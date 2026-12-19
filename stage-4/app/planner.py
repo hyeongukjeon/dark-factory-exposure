@@ -26,7 +26,12 @@ upgrades would still close an open exposure, it is added.
                   "exploited_day": int or None}}
     exposures    {(deployment_id, advisory_id): opened_day}
     freezes      {deployment_id: [(from, until), ...]}
+    accepted     {(deployment_id, advisory_id): until}, the acceptances covering `day`
+    plans        {day: upgrades} of the plans made on the 14 days before `day`
     returns      [{"deployment_id", "ecosystem", "package", "version": text as released}]
+
+`advisories` holds each advisory's current values and no withdrawn one, so no exposure in
+`exposures` names one that is missing.
 """
 import functools
 import heapq
@@ -686,7 +691,8 @@ class _Planner:
                     hopeless.add(state)
 
 
-def plan(day, slots, deployments, releases, advisories, exposures, freezes):
+def plan(day, slots, deployments, releases, advisories, exposures, freezes,
+         accepted=None, plans=None):
     """The upgrades of `day`'s plan."""
     if slots <= 0:
         return []
