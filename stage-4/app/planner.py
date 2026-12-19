@@ -85,6 +85,10 @@ _QUICK_NODES = 80         # partial sets rule 4 looks at before it searches a pa
 _START_SECONDS = 0.2      # building the first moves
 _SECONDS = 0.35           # building further moves and buying
 _LAST_SECONDS = 0.42      # the search for rule 4: a late plan is worse than a short one
+# A fleet with more open exposures than this also costs more to read in and to write out, so
+# buying and searching give up this many seconds sooner.
+_CROWDED = 12000
+_CROWDED_SECONDS = 0.08
 
 
 def _fix_by(opened_day, severity):
@@ -736,11 +740,15 @@ class _Planner:
         """Rule 4 for single upgrades, however late it is. One more upgrade has only its own
         requirements and those on it to meet, so this costs a few comparisons a version."""
         ranges = {}                # site number -> the ranges its packages are held to
+        bought = {}                # package -> positions whose slot is already paid for
+        for package, position, only in used:
+            if not only:
+                bought.setdefault(package, set()).add(position)
         hopeless = set()           # (what a site runs and plans, package): nothing to add
-        added = True
-        while added and len(used) <= self.slots:
-            added = False
-            for _, number, package in pairs:
+        todo = pairs
+        while todo:
+            changed = set()        # only a site's own upgrades can open up more on it
+            for _, number, package in todo:
                 site = self.sites[number]
                 if package in site.upgrades:
                     continue
@@ -753,20 +761,26 @@ class _Planner:
                 first, end = 0, math.inf
                 for low, high in held.get(package, {}).values():
                     first, end = max(first, low), min(end, high)
-                full = len(used) >= self.slots
-                for position in site.newer(package):
+                if len(used) >= self.slots:      # only what shares a slot can still be added
+                    current = site.current[package]
+                    positions = sorted((v for v in bought.get(package, ()) if v > current),
+                                       reverse=True)
+                else:
+                    positions = site.newer(package)
+                for position in positions:
                     if position < first:
                         break
                     if position < end and site.closes(package, position) \
-                            and not (full and self.group(site, package, position) not in used) \
                             and site.meets(package, position):
                         if self.add(site, {package: position}, used):
                             hopeless.clear()
+                            bought.setdefault(package, set()).add(position)
                         site.rehold(held, package, site.current[package], position)
-                        added = True
+                        changed.add(number)
                         break
                 else:
                     hopeless.add(state)
+            todo = [pair for pair in todo if pair[1] in changed]
 
 
 def plan(day, slots, deployments, releases, advisories, exposures, freezes,
@@ -780,6 +794,8 @@ def plan(day, slots, deployments, releases, advisories, exposures, freezes,
     planner = _Planner(sites, linked, slots)
     planner.started = started
     planner.start()
+    if len(exposures) > _CROWDED:      # after the first moves, which every plan needs
+        planner.started -= _CROWDED_SECONDS
     planner.fill()
     planner.refill()
     planner.complete()
