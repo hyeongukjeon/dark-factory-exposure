@@ -124,11 +124,13 @@ def test_replay_and_reuse_and_order_against_stale_time(s, what):
     ok(s.scan2("d3", LIB, 30), 200)
     again = s.post(path, token, body, k)                       # a repeat before stale_time
     assert (again.status_code, again.content) == (first.status_code, first.content)
-    ok(s.post(path, token, {**body, "day": 31}, k), 409, "idempotency_key_reuse")
+    later = {**body, "day": 31, **({"until": 40} if what == "accept" else {})}
+    ok(s.post(path, token, later, k), 409, "idempotency_key_reuse")
     ok(s.post(path, token, {**body, "day": 9}, k), 409, "idempotency_key_reuse")  # before stale
     other = PATHS["withdraw" if what != "withdraw" else "flag"]
     if what != "accept":
-        ok(s.post(other, token, body, k), 409, "idempotency_key_reuse")
+        theirs = GOOD["withdraw" if what != "withdraw" else "flag"]   # valid there
+        ok(s.post(other, token, theirs, k), 409, "idempotency_key_reuse")
     ok(s.post(path, token, {**body, "day": "x"}, k), 422)      # body before the key
     ok(s.post(path, token, body), 409, "stale_time")
 

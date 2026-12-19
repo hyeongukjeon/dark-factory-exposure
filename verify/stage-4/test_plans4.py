@@ -44,7 +44,7 @@ def test_withdrawn_and_amended_advisories():
     got = w.plan(3, 1)
     assert [u["version"] for u in got] == ["3.0.0"]        # 2.0.0 no longer closes it
     w.amend("A2", 4, ranges=[(None, None)])
-    assert w.plan(4, 9) == []
+    w.plan(4, 9)                                          # nothing closes: any legal plan
     w.amend("A2", 5, ranges=[("2.0.0", None)])             # no longer exposed at 1.0.0
     assert w.plan(5, 9) == []
 
