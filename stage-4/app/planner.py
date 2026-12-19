@@ -54,12 +54,21 @@ PARAMS = {
     "pending": 0.5,       # gain factor while such a fix is awaited: upgrading now costs a
                           # second upgrade when it ships
     "share": 0.8,         # exponent on the slots a set of groups takes, when ranking it
+    "blocked": 0.15,      # gain factor for a team that seems unable to carry out upgrades
+    "evidence": 3,        # days back a plan still says whether a team is carrying them out
+    "probe": 2,           # upgrades of a team, none reported done, before it is doubted
+    "retry": 0.3,         # gain factor for an upgrade planned before and not reported done:
+                          # it failed, or the report of it is late
+    "memory": 10,         # days such an upgrade is remembered
+    "accept": 0.1,        # daily chance a team accepts a low-severity exposure open a week
+    "delay": 10.0,        # mean days from publication to the exploit flag
 }
 
 _BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 _EXPLOITED = 10
 _OVERDUE = 5
-_MEAN_EXPLOIT_DELAY = 10.0
+_ACCEPTABLE = 40          # the severity below which teams accept risk rather than upgrade
+_ACCEPT_AFTER = 7         # days an exposure is open before they do
 _LOOK_AHEAD = 35          # days searched for a deployment's next chance to upgrade
 _MOST_TARGETS = 32        # versions of one package weighed per pair; keeps planning inside 1 s
 _ROOTS = 4                # versions of one pair that moves are built around
@@ -71,13 +80,15 @@ _WHOLE_SUBSETS = 4        # sets of groups up to this size count the moves insid
 _QUICK_NODES = 80         # partial sets rule 4 looks at before it searches a pair in full
 # The request limit is 1 s. Each stage of planning stops looking at this many seconds in, so a
 # fleet too tangled to search in full still gets a plan in time.
-_START_SECONDS = 0.22     # building the first moves
-_SECONDS = 0.4            # building further moves and buying
-_LAST_SECONDS = 0.5       # the search for rule 4: a late plan is worse than a short one
+_START_SECONDS = 0.2      # building the first moves
+_SECONDS = 0.35           # building further moves and buying
+_LAST_SECONDS = 0.42      # the search for rule 4: a late plan is worse than a short one
 
 
 def _fix_by(opened_day, severity):
-    return opened_day + next(days for floor, days in _BANDS if severity >= floor)
+    for floor, days in _BANDS:
+        if severity >= floor:
+            return opened_day + days
 
 
 def _bits(mask):
@@ -115,24 +126,30 @@ def _exploit_chance(advisory, day):
     """The chance an advisory not flagged yet still will be, given its age."""
     chance = advisory["likelihood"] / 1000
     age = min(max(0, day - advisory["published_day"]), 10_000)     # a day may be any integer
-    left = chance * math.exp(-age / _MEAN_EXPLOIT_DELAY)
+    left = chance * math.exp(-age / PARAMS["delay"])
     total = left + 1 - chance
     return left / total if total > 0 else 1.0
 
 
-def _expected(advisory, day, fix_by, days):
-    """Discounted weight per unit criticality of one exposure over `days` days from `day`."""
+def _expected(advisory, day, fix_by, days, accepted=0, age=0):
+    """Discounted weight per unit criticality of one exposure over `days` days from `day`, of
+    which the first `accepted` weigh nothing. `age` is how many days it has been open."""
     decay = PARAMS["decay"]
     flagged = advisory["exploited_day"] is not None
     chance = 0.0 if flagged else _exploit_chance(advisory, day)
     total, factor, unflagged = 0.0, 1.0, 1.0
-    step = math.exp(-1 / _MEAN_EXPLOIT_DELAY)
+    step = math.exp(-1 / PARAMS["delay"])
+    kept = 1.0 - PARAMS["accept"] if advisory["severity"] < _ACCEPTABLE else 1.0
+    owed = 1.0            # the chance its team has not accepted it yet
     for ahead in range(days):
         multiplier = (_EXPLOITED if flagged else
                       1 + PARAMS["exploit"] * (_EXPLOITED - 1) * chance * (1 - unflagged))
         if day + ahead > fix_by:
             multiplier *= _OVERDUE
-        total += factor * multiplier
+        if age + ahead >= _ACCEPT_AFTER:
+            owed *= kept
+        if ahead >= accepted:
+            total += owed * factor * multiplier
         factor *= decay
         unflagged *= step
     return advisory["severity"] * total
@@ -231,7 +248,38 @@ class _Package:
         return best
 
 
-def _sites(day, deployments, releases, advisories, exposures, freezes):
+def _evidence(day, deployments, plans):
+    """What earlier plans and the scans since say about today: the teams that seem unable to
+    carry out upgrades, and the (deployment, package) upgrades still not reported done."""
+    latest = {}        # team -> (upgrades of it in its latest plan, how many are done)
+    missing = set()
+    for past in sorted(plans, reverse=True):
+        if not 0 < day - past <= max(PARAMS["evidence"], PARAMS["memory"]):
+            continue
+        counts = {}
+        for upgrade in plans[past]:
+            deployment_id = upgrade["deployment_id"]
+            deployment = deployments[deployment_id]
+            ecosystem = upgrade.get("ecosystem", versions.DEFAULT)
+            package = ecosystem, upgrade["package"]
+            running = deployment["packages"].get(package)
+            if running is None:
+                continue
+            done = versions.key(ecosystem, running) >= versions.key(ecosystem, upgrade["version"])
+            count = counts.setdefault(deployment.get("team_id"), [0, 0])
+            count[0] += 1
+            count[1] += done
+            if not done and day - past <= PARAMS["memory"]:
+                missing.add((deployment_id, package))
+        if day - past <= PARAMS["evidence"]:
+            for team, count in counts.items():
+                latest.setdefault(team, count)
+    blocked = {team for team, (made, done) in latest.items()
+               if made >= PARAMS["probe"] and not done}
+    return blocked, missing
+
+
+def _sites(day, deployments, releases, advisories, exposures, freezes, accepted, plans):
     """A `Site` for every deployment that may be upgraded today, each package's `_Package`,
     and the packages that some requirement names or comes from."""
     known = {}         # package -> [(advisory id, advisory)]
@@ -256,6 +304,7 @@ def _sites(day, deployments, releases, advisories, exposures, freezes):
                                      known.get(package, []), future, day)
 
     linked = set()
+    spans = {}         # most releases of a package require the same ranges
     for package, info in packages.items():
         rows = releases.get(package, {})
         for position, key in enumerate(info.ordered):
@@ -269,13 +318,19 @@ def _sites(day, deployments, releases, advisories, exposures, freezes):
                 if other is None:         # nobody runs it: the requirement cannot hold
                     found.append((needed, 0, 0))
                 else:
-                    found.append((needed, *_span(other.ordered, package[0], row["range"])))
+                    bounds = row["range"]
+                    of = needed, bounds["introduced"], bounds["fixed"]
+                    span = spans.get(of)
+                    if span is None:
+                        span = spans[of] = _span(other.ordered, package[0], bounds)
+                    found.append((needed, *span))
                     linked.add(needed)
             info.requires[position] = tuple(found)
             linked.add(package)
         info.all_requirements = list(dict.fromkeys(row for found in info.requires for row in found))
 
-    weights = {}       # (advisory id, fix-by, days) -> expected weight
+    blocked, missing = _evidence(day, deployments, plans)
+    weights = {}       # (advisory id, fix-by, days, accepted days, age) -> expected weight
     sites = []
     for deployment_id in sorted(deployments):
         deployment = deployments[deployment_id]
@@ -287,25 +342,37 @@ def _sites(day, deployments, releases, advisories, exposures, freezes):
             position = packages[name].position.get(versions.key(name[0], running))
             if position is not None:
                 current[name] = position
-        site = Site(deployment_id, packages, current,
-                    deployment["criticality"] ** PARAMS["criticality"])
+        worth = deployment["criticality"] ** PARAMS["criticality"]
+        if deployment.get("team_id") in blocked:
+            worth *= PARAMS["blocked"]
+        site = Site(deployment_id, packages, current, worth)
         gap = _gap(deployment["windows"], frozen, day)
         days = max(1, int(round(PARAMS["gap"] * gap)) + PARAMS["horizon"])
         for name in current:
-            values, exposed = [], 0
+            if (deployment_id, name) in missing:
+                site.doubt[name] = PARAMS["retry"]
+            values, exposed, owed = [], 0, 0
             for n, (advisory_id, advisory) in enumerate(packages[name].rows):
                 opened = exposures.get((deployment_id, advisory_id))
+                until = accepted.get((deployment_id, advisory_id))
+                spared = 0 if until is None or until < day else min(until - day + 1, days)
                 if opened is not None:
                     exposed |= 1 << n
-                fix_by = _fix_by(day if opened is None else opened, advisory["severity"])
-                value = weights.get((advisory_id, fix_by, days))
+                    if not spared:
+                        owed |= 1 << n
+                since = day if opened is None else opened
+                fix_by = _fix_by(since, advisory["severity"])
+                age = min(day - since, _ACCEPT_AFTER)
+                value = weights.get((advisory_id, fix_by, days, spared, age))
                 if value is None:
-                    value = weights[advisory_id, fix_by, days] = _expected(advisory, day, fix_by,
-                                                                           days)
+                    value = weights[advisory_id, fix_by, days, spared, age] = _expected(
+                        advisory, day, fix_by, days, spared, age)
                 values.append(value)
             site.values[name] = values
             if exposed:
                 site.exposed[name] = exposed
+            if owed:
+                site.owed[name] = owed
         sites.append(site)
     return sites, packages, linked
 
@@ -403,15 +470,15 @@ class _Planner:
 
     def start(self):
         """The first moves, for the most exposed sites first in case time runs out."""
-        worst = [max((self.urgency(n, p) for p in site.exposed), default=0.0)
+        worst = [max((self.urgency(n, p) for p in site.owed), default=0.0)
                  for n, site in enumerate(self.sites)]
         for number in sorted(range(len(self.sites)), key=lambda n: (-worst[n], n)):
             site = self.sites[number]
             options = self.options(site)
-            for package in sorted(site.current, key=lambda p: (p not in site.exposed, p)):
+            for package in sorted(site.current, key=lambda p: (p not in site.owed, p)):
                 if self.late(_START_SECONDS):
                     return
-                exposed = site.exposed.get(package, 0)
+                exposed = site.owed.get(package, 0)
                 targets = (site.newer(package) if package in self.linked else
                            [v for v in site.packages[package].worthwhile
                             if v > site.current[package]])
@@ -606,7 +673,7 @@ class _Planner:
         # the most pressing pairs take the free slots first
         pairs = sorted((-self.urgency(number, package), number, package)
                        for number, site in enumerate(self.sites)
-                       for package in site.exposed if package not in site.upgrades)
+                       for package in site.owed if package not in site.upgrades)
         answers = {}               # (what a site runs and plans, package) -> the set found
         alike = {}                 # what a site runs -> the sites that run exactly that
         for number, site in enumerate(self.sites):
@@ -640,13 +707,13 @@ class _Planner:
                         hopeless.clear()
                     # sites that run and plan the same take the same set while it fits
                     for other in (self.sites[n] for n in alike[site.running]):
-                        if other.upgrades == before and package in other.exposed \
+                        if other.upgrades == before and package in other.owed \
                                 and len(used | self.groups(other, found)) <= self.slots:
                             self.add(other, found, used)
         self.sweep(pairs, used)
 
     def state_of(self, site, package):
-        return (site.running, frozenset(site.upgrades.items()), site.exposed[package], package)
+        return (site.running, frozenset(site.upgrades.items()), site.owed[package], package)
 
     def add(self, site, found, used) -> bool:
         """Put `found` into the plan. Whether it bought a version that other sites could now
@@ -659,7 +726,7 @@ class _Planner:
     def sweep(self, pairs, used):
         """Rule 4 for single upgrades, however late it is. One more upgrade has only its own
         requirements and those on it to meet, so this costs a few comparisons a version."""
-        bounds = {}                # site number -> the positions its packages are held to
+        ranges = {}                # site number -> the ranges its packages are held to
         hopeless = set()           # (what a site runs and plans, package): nothing to add
         added = True
         while added and len(used) <= self.slots:
@@ -671,10 +738,12 @@ class _Planner:
                 state = self.state_of(site, package)     # sites alike are tried once
                 if state in hopeless:
                     continue
-                held = bounds.get(number)
+                held = ranges.get(number)
                 if held is None:
-                    held = bounds[number] = site.held()
-                first, end = held.get(package, (0, math.inf))
+                    held = ranges[number] = site.held()
+                first, end = 0, math.inf
+                for low, high in held.get(package, {}).values():
+                    first, end = max(first, low), min(end, high)
                 full = len(used) >= self.slots
                 for position in site.newer(package):
                     if position < first:
@@ -684,7 +753,7 @@ class _Planner:
                             and site.meets(package, position):
                         if self.add(site, {package: position}, used):
                             hopeless.clear()
-                        del bounds[number]
+                        site.rehold(held, package, site.current[package], position)
                         added = True
                         break
                 else:
@@ -697,7 +766,8 @@ def plan(day, slots, deployments, releases, advisories, exposures, freezes,
     if slots <= 0:
         return []
     started = time.monotonic()
-    sites, packages, linked = _sites(day, deployments, releases, advisories, exposures, freezes)
+    sites, packages, linked = _sites(day, deployments, releases, advisories, exposures, freezes,
+                                     accepted or {}, plans or {})
     planner = _Planner(sites, linked, slots)
     planner.started = started
     planner.start()

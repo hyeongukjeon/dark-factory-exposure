@@ -20,6 +20,8 @@ class Site:
         self.running = tuple(current.items())
         self.criticality = criticality
         self.exposed = {}                 # package -> mask of advisories it is exposed to
+        self.owed = {}                    # the same without accepted risk: what rule 4 counts
+        self.doubt = {}                   # package -> scale on the gain of upgrading it
         self.values = {}                  # package -> expected weight of each advisory
         self.upgrades = {}                # package -> position: what the plan does here
         self._gains = {}
@@ -36,15 +38,16 @@ class Site:
             removed = info.later[current] - info.later[position]
             removed += sum(values[n] for n in info.holding(self.exposed.get(package, 0)))
             removed -= sum(values[n] for n in info.inside(position))
-            found = self.criticality * removed
+            found = self.criticality * self.doubt.get(package, 1.0) * removed
             if found > 0 and info.masks[position] & info.awaited:
                 found *= info.pending
             self._gains[package, position] = found
         return found
 
     def closes(self, package, position) -> int:
-        """The open exposures of `package` that moving to `position` closes, as a mask."""
-        return self.exposed.get(package, 0) & ~self.packages[package].masks[position]
+        """The exposures of `package` that rule 4 counts and moving to `position` closes, as
+        a mask."""
+        return self.owed.get(package, 0) & ~self.packages[package].masks[position]
 
     def newer(self, package) -> list:
         """The positions `package` may move to here, newest first."""
@@ -76,18 +79,21 @@ class Site:
         return self._bounds.get(package, ())
 
     def held(self) -> dict:
-        """package -> (first, end): the positions one more upgrade of it must lie in for the
-        requirements on it to hold, given the upgrades already planned."""
+        """needed package -> {holder: (first, end)}: the ranges put on each package once the
+        planned upgrades are carried out. `rehold` keeps it up to date."""
         found = {}
-        rows = [row for holder, position in self.upgrades.items()
-                for row in self.packages[holder].requires[position]]
-        rows += [(needed, first, end) for holder, position in self.current.items()
-                 if holder not in self.upgrades
-                 for needed, first, end in self.packages[holder].requires[position]]
-        for needed, first, end in rows:
-            low, high = found.get(needed, (first, end))
-            found[needed] = (max(low, first), min(high, end))
+        for holder, position in {**self.current, **self.upgrades}.items():
+            for needed, first, end in self.packages[holder].requires[position]:
+                found.setdefault(needed, {})[holder] = (first, end)
         return found
+
+    def rehold(self, held: dict, holder, before: int, after: int):
+        """Move `holder`'s ranges in `held` from position `before` to `after`."""
+        requires = self.packages[holder].requires
+        for needed, _, _ in requires[before]:
+            held[needed].pop(holder, None)
+        for needed, first, end in requires[after]:
+            held.setdefault(needed, {})[holder] = (first, end)
 
     def meets(self, package, position) -> bool:
         """Whether what `package` requires at `position` holds beside the planned upgrades."""
