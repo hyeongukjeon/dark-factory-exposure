@@ -92,7 +92,10 @@ print("open exposures", len(model.open), flush=True)
 first = key()
 for day in range(1, 150):
     slots = 1000 if day % 10 == 0 else r.choice([1, 5, 36, 100])
+    t0 = time.monotonic()
     made = timed(f"plan", lambda: s.plan(day, slots, first if day == 1 else None), 201)
+    if time.monotonic() - t0 > 1:
+        print(f"LATE PLAN day {day} slots {slots}: {time.monotonic() - t0:.2f}s", flush=True)
     got = made.json()["plan"]["upgrades"]
     if day in (1, 2, 30, 90):
         t = time.monotonic()
