@@ -25,3 +25,27 @@ for n in (5, 10, 50):
     with ThreadPoolExecutor(n) as p:
         got = sorted(p.map(one, range(n)))
     print(f"{n} concurrent distinct (as_of, known) summaries: median {got[n//2]:.2f}s worst {got[-1]:.2f}s")
+
+# The plan in flight beside everything else (not other days' plans): the realistic burst.
+def burst(label, calls):
+    def one(call):
+        s = time.monotonic()
+        r = call()
+        return time.monotonic() - s, r.status_code
+    with ThreadPoolExecutor(50) as p:
+        got = list(p.map(one, calls))
+    codes = {c: sum(1 for _, k in got if k == c) for _, c in got}
+    print(f"{label}: worst {max(t for t, _ in got):.2f}s statuses {codes}", flush=True)
+
+
+deps = [f"dep-{i:03}" for i in range(300)]
+for n in range(3):
+    day = a.summary_of()["day"] + 1
+    k = f"plan-{day}-{time.time()}"
+    burst("50 retries of one new plan", [lambda: a.plan(day, 1000, k=k)] * 50)
+    burst("50 keys for one new day", [lambda: a.plan(day + 1, 1000)] * 50)
+    d2 = day + 2
+    burst("one new plan, 49 reads and writes", [lambda: a.plan(d2, 1000)] + [
+        (lambda i=i: a.get("/summary")) if i % 3 == 0 else
+        (lambda i=i: a.accept(deps[i], "ADV-0001", d2 + 3, d2)) if i % 3 == 1 else
+        (lambda i=i: a.scan2(deps[i], [], d2 - 3)) for i in range(49)])
