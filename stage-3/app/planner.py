@@ -39,16 +39,16 @@ from . import versions
 from .closure import Site, solutions
 
 PARAMS = {
-    "horizon": 6,         # days of risk counted beyond the next chance to upgrade
-    "gap": 0.4,           # weight of the days until that chance
+    "horizon": 12,        # days of risk counted beyond the next chance to upgrade
+    "gap": 1.0,           # weight of the days until that chance
     "decay": 0.93,        # discount per day ahead
     "future": 4.0,        # days of risk a future advisory is worth
     "exploit": 0.7,       # scale on the chance of a later exploit
-    "criticality": 0.7,   # exponent on criticality
+    "criticality": 1.0,   # exponent on criticality
     "wait": 3,            # days a fix not out yet is still expected
-    "pending": 0.3,       # gain factor while such a fix is awaited: upgrading now costs a
+    "pending": 0.5,       # gain factor while such a fix is awaited: upgrading now costs a
                           # second upgrade when it ships
-    "share": 1.0,         # exponent on the slots a set of groups takes, when ranking it
+    "share": 0.8,         # exponent on the slots a set of groups takes, when ranking it
 }
 
 _BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
