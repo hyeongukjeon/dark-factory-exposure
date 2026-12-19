@@ -4,6 +4,12 @@ Every function either returns the accepted value or raises `Invalid`.
 """
 import json
 import re
+import sys
+
+# A day has no upper bound in the spec, but a body is held to the interpreter's usual number of
+# digits. Arithmetic on an accepted day (its fix-by) can be a digit longer and must still print.
+MAX_DIGITS = 4300
+sys.set_int_max_str_digits(MAX_DIGITS + 100)
 
 _NUMBER = r"(0|[1-9][0-9]{0,8})"
 VERSION = re.compile(rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}")
@@ -19,10 +25,17 @@ def _no_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
+def _whole_number(literal):
+    if len(literal) > MAX_DIGITS:
+        raise ValueError("number too long")
+    return int(literal)
+
+
 def parse(raw: bytes):
     """The JSON value of a request body."""
     try:
-        return json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+        return json.loads(raw.decode("utf-8"), parse_constant=_no_constant,
+                          parse_int=_whole_number)
     except (ValueError, RecursionError) as exc:
         raise Invalid("the body is not JSON") from exc
 
