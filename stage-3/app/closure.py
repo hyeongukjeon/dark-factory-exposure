@@ -1,0 +1,107 @@
+"""Which sets of upgrades of one deployment keep requirements holding (stage-3 spec, "Plans").
+
+A *site* is one deployment that may be upgraded today. Versions are positions in their
+package's releases, oldest first. A requirement is `(package, first, end)`: it holds when the
+site runs `package` at a position from `first` up to, but not including, `end`.
+
+After a set of upgrades `{package: position}` of a site is carried out together, every
+requirement of an upgraded package must hold, and so must every requirement on one.
+"""
+
+
+class Site:
+    """One deployment's packages, and what moving them is worth."""
+
+    def __init__(self, deployment_id, packages, current, criticality):
+        self.id = deployment_id
+        self.packages = packages          # package -> planner._Package
+        self.current = current            # package -> position it runs
+        self.criticality = criticality
+        self.exposed = {}                 # package -> mask of advisories it is exposed to
+        self.values = {}                  # package -> expected weight of each advisory
+        self.upgrades = {}                # package -> position: what the plan does here
+        self._gains = {}
+        self._on = None                   # package -> [(holder, first, end)] as running now
+
+    def gain(self, package, position) -> float:
+        """The risk that moving `package` to `position` is expected to remove."""
+        found = self._gains.get((package, position))
+        if found is None:
+            info = self.packages[package]
+            values = self.values[package]
+            current = self.current[package]
+            removed = info.later[current] - info.later[position]
+            removed += sum(values[n] for n in info.holding(self.exposed.get(package, 0)))
+            removed -= sum(values[n] for n in info.inside(position))
+            found = self.criticality * removed
+            if found > 0 and info.masks[position] & info.awaited:
+                found *= info.pending
+            self._gains[package, position] = found
+        return found
+
+    def closes(self, package, position) -> int:
+        """The open exposures of `package` that moving to `position` closes, as a mask."""
+        return self.exposed.get(package, 0) & ~self.packages[package].masks[position]
+
+    def newer(self, package) -> list:
+        """The positions `package` may move to here, newest first."""
+        current = self.current[package]
+        live = self.packages[package].live
+        for count, position in enumerate(live):
+            if position <= current:
+                return live[:count]
+        return live
+
+    def required_of(self, package) -> list:
+        """The requirements that running packages place on `package` as they are now."""
+        if self._on is None:
+            on = {}
+            for holder, position in self.current.items():
+                for needed, first, end in self.packages[holder].requires[position]:
+                    on.setdefault(needed, []).append((holder, first, end))
+            self._on = on
+        return self._on.get(package, ())
+
+    def broken(self, upgrades: dict):
+        """A requirement on or of an upgraded package that would not hold, as
+        `(holder, needed package, first, end)`, or None."""
+        current = self.current
+        for package, position in upgrades.items():
+            for needed, first, end in self.packages[package].requires[position]:
+                there = upgrades.get(needed)
+                if there is None:
+                    there = current.get(needed)
+                if there is None or not first <= there < end:
+                    return package, needed, first, end
+            for holder, first, end in self.required_of(package):
+                if holder not in upgrades and not first <= position < end:
+                    return holder, package, first, end
+        return None
+
+
+def solutions(site: Site, chosen: dict, base: dict, options, limit: int, nodes: int):
+    """Up to `limit` sets that extend `chosen` so that `base` and the set may be carried out
+    together. A broken requirement is mended by moving the required package into its range or
+    the requiring one to a newer release, so every minimal solution is found; `options(package)`
+    lists the positions to try, best first. At most `nodes` partial sets are looked at."""
+    found, seen, stack = [], set(), [dict(chosen)]
+    while stack and nodes > 0 and len(found) < limit:
+        partial = stack.pop()
+        key = frozenset(partial.items())
+        if key in seen:
+            continue
+        seen.add(key)
+        nodes -= 1
+        problem = site.broken({**base, **partial} if base else partial)
+        if problem is None:
+            found.append(partial)
+            continue
+        holder, needed, first, end = problem
+        following = []
+        if needed not in partial and needed not in base and needed in site.current:
+            following += [{**partial, needed: position} for position in options(needed)
+                          if first <= position < end]
+        if holder not in partial and holder not in base:
+            following += [{**partial, holder: position} for position in options(holder)]
+        stack += reversed(following)          # the first option is looked at first
+    return found

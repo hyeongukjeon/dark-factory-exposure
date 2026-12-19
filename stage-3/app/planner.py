@@ -1,23 +1,26 @@
-"""Which upgrades to put on a day's plan (stage-1 spec §1, §10, §11; stage-2 spec "Plans").
+"""Which upgrades to put on a day's plan (stage-1 spec §1, §10, §11; stage-2 spec "Plans";
+stage-3 spec "Plans").
 
-A *pair* is one package on one deployment that may be upgraded today. Each version a pair could
-move to has a *gain*: the risk the upgrade is expected to remove over the days until the
-deployment can realistically be upgraded again, counting both the open exposures it closes and
-the advisories a newer version is less likely to be caught by later.
+Each version a deployment's package could move to has a *gain*: the risk the upgrade is
+expected to remove over the days until the deployment can realistically be upgraded again,
+counting both the open exposures it closes and the advisories a newer version is less likely
+to be caught by later.
 
-A *slot* buys either one `plain` upgrade, or every upgrade of one other package to one version.
-Slots are filled greedily with whatever adds the most gain; every pair then moves to the best
-version the chosen slots offer it, so shared slots carry as many deployments as they help.
+A *slot* buys a *group*: either one `plain` upgrade, or every upgrade of one other package to
+one version. Requirements between packages mean that one upgrade may need others with it, so
+what is chosen is a *move*: a set of upgrades of one deployment that keeps every requirement
+holding (`closure`). Sets of groups are bought greedily by the gain they add per slot, over
+all the deployments that can then carry out a move.
 
-Rule 4 holds by construction: a pair with a version that would close an open exposure is only
-offered such versions, and slots are filled until every such pair is served or none is left.
+Rule 4 is made sure of at the end by an exact search: while a slot is free and some set of
+upgrades would still close an open exposure, it is added.
 
 `plan` is a pure, deterministic function of its arguments; their iteration order never matters.
 
     deployments  {deployment_id: {"criticality": int, "windows": [int],
                   "packages": {(ecosystem, name): version text as scanned}, ...}}
     releases     {(ecosystem, name): {versions.key(...): {"version": text as released,
-                  "day": int, "yanked": bool}}}
+                  "day": int, "yanked": bool, "requires": [as published]}}}
     advisories   {advisory_id: {"package": (ecosystem, name), "ranges": [as published],
                   "severity": int, "likelihood": int, "published_day": int,
                   "exploited_day": int or None}}
@@ -28,9 +31,12 @@ offered such versions, and slots are filled until every such pair is served or n
 import functools
 import heapq
 import math
+import time
 from bisect import bisect_left
+from itertools import combinations
 
 from . import versions
+from .closure import Site, solutions
 
 PARAMS = {
     "horizon": 6,         # days of risk counted beyond the next chance to upgrade
@@ -41,7 +47,9 @@ PARAMS = {
     "criticality": 0.7,   # exponent on criticality
     "wait": 3,            # days a fix not out yet is still expected
     "pending": 0.3,       # gain factor while such a fix is awaited: upgrading now costs a
-}                         # second upgrade when it ships
+                          # second upgrade when it ships
+    "share": 1.0,         # exponent on the slots a set of groups takes, when ranking it
+}
 
 _BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 _EXPLOITED = 10
@@ -49,6 +57,12 @@ _OVERDUE = 5
 _MEAN_EXPLOIT_DELAY = 10.0
 _LOOK_AHEAD = 35          # days searched for a deployment's next chance to upgrade
 _MOST_TARGETS = 32        # versions of one package weighed per pair; keeps planning inside 1 s
+_ROOTS = 4                # versions of one pair that moves are built around
+_WAYS = 3                 # moves built around one such version
+_NODES = 40               # partial sets looked at to build them
+_EXACT_NODES = 4000       # partial sets the exact search of rule 4 looks at for one pair
+_WHOLE_SUBSETS = 4        # sets of groups up to this size count the moves inside them
+_SECONDS = 0.55           # no new moves are looked for past this, well inside the 1 s limit
 
 
 def _fix_by(opened_day, severity):
@@ -65,17 +79,18 @@ def _bits(mask):
     return found
 
 
+def _span(ordered, ecosystem, row):
+    """The releases inside one range, as [first, end) positions in `ordered`."""
+    low, high = (None if row[end] is None else versions.key(ecosystem, row[end])
+                 for end in ("introduced", "fixed"))
+    return (0 if low is None else bisect_left(ordered, low),
+            len(ordered) if high is None else bisect_left(ordered, high))
+
+
 def _spans(ordered, ecosystem, ranges):
     """The releases inside `ranges`, as merged [first, end) positions in `ordered`."""
-    spans = []
-    for row in ranges:
-        low, high = (None if row[end] is None else versions.key(ecosystem, row[end])
-                     for end in ("introduced", "fixed"))
-        first = 0 if low is None else bisect_left(ordered, low)
-        end = len(ordered) if high is None else bisect_left(ordered, high)
-        if first < end:
-            spans.append([first, end])
-    spans.sort()
+    spans = sorted([first, end] for first, end in
+                   (_span(ordered, ecosystem, row) for row in ranges) if first < end)
     merged = []
     for first, end in spans:
         if merged and first <= merged[-1][1]:
@@ -145,12 +160,16 @@ class _Package:
     package's advisories is a bit mask over `rows`."""
 
     def __init__(self, ecosystem, releases, rows, future, day):
-        ordered = sorted(releases)
+        ordered = self.ordered = sorted(releases)
         count = len(ordered)
         self.texts = [releases[k]["version"] for k in ordered]
         self.position = {k: i for i, k in enumerate(ordered)}
         self.rows = rows                  # [(advisory id, advisory)]
         self.later = [future * chance for chance in _covered_chances(count)]
+        self.pending = PARAMS["pending"]
+        self.live = [i for i in range(count - 1, -1, -1) if not releases[ordered[i]]["yanked"]]
+        self.requires = [()] * count      # filled in once every package is built
+        self._holding = {}
 
         changes = [0] * (count + 1)       # which advisories start or stop holding at a release
         for n, (_, advisory) in enumerate(rows):
@@ -161,6 +180,7 @@ class _Package:
         for index in range(count):
             holding ^= changes[index]
             masks.append(holding)
+        self.masks = masks
 
         # Advisories whose fix is still awaited: recent, and holding even the newest release.
         self.awaited = 0
@@ -169,67 +189,39 @@ class _Package:
                     and masks[-1] >> n & 1:
                 self.awaited |= 1 << n
 
-        # The versions worth moving to, newest first, as (index, mask of holding advisories).
-        # One is left out when a newer one is held by no advisory that does not hold it too
-        # and is no likelier to be caught later: the newer one always wins. Only the newest
-        # few are compared with, which is enough to prune and keeps this linear.
+    def holding(self, mask):
+        found = self._holding.get(mask)
+        if found is None:
+            found = self._holding[mask] = _bits(mask)
+        return found
+
+    def inside(self, position):
+        return self.holding(self.masks[position])
+
+    @functools.cached_property
+    def worthwhile(self):
+        """The positions worth moving to when no requirement is involved, newest first: one is
+        left out when a newer one is held by no advisory that does not hold it too and is no
+        likelier to be caught later. Only the newest few are compared with."""
         best = []
-        for index in range(count - 1, -1, -1):
-            if releases[ordered[index]]["yanked"]:
-                continue
-            outside, later = ~masks[index], self.later[index]
-            if not any(other & outside == 0 and self.later[newer] <= later
-                       for newer, other in best[:_MOST_TARGETS]):
-                best.append((index, masks[index]))
-        self.every = [(index, mask, _bits(mask)) for index, mask in best]
-        self.targets = self.every
-        if len(self.every) > _MOST_TARGETS:
+        for index in self.live:
+            outside, later = ~self.masks[index], self.later[index]
+            if not any(self.masks[newer] & outside == 0 and self.later[newer] <= later
+                       for newer in best[:_MOST_TARGETS]):
+                best.append(index)
+        if len(best) > _MOST_TARGETS:
             harm = [advisory["severity"] * (1000 + 9 * advisory["likelihood"]) / 1000
-                    for _, advisory in rows]
-            kept = heapq.nsmallest(
-                _MOST_TARGETS, self.every,
-                key=lambda t: (self.later[t[0]] + sum(harm[n] for n in t[2]), -t[0]))
-            self.targets = sorted(kept, reverse=True)
+                    for _, advisory in self.rows]
+            best = sorted(heapq.nsmallest(
+                _MOST_TARGETS, best,
+                key=lambda i: (self.later[i] + sum(harm[n] for n in self.inside(i)), -i)),
+                reverse=True)
+        return best
 
 
-def _options(package, current, exposed, values, criticality):
-    """{target index: gain} for a pair running release `current`, and whether it can close an
-    open exposure (then only the versions that do are offered). `exposed` is a mask."""
-    before = package.later[current]
-    for n in _bits(exposed):
-        before += values[n]
-
-    def gain(target):
-        index, mask, inside = target
-        after = package.later[index]
-        for n in inside:
-            after += values[n]
-        found = criticality * (before - after)
-        return found * PARAMS["pending"] if mask & package.awaited else found
-
-    closing, other = {}, {}
-    for target in package.targets:           # newest first
-        index, mask, _ = target
-        if index <= current:
-            break
-        if exposed & ~mask:
-            closing[index] = gain(target)
-        else:
-            found = gain(target)
-            if found > 0:
-                other[index] = found
-    if exposed and not closing and package.targets is not package.every:
-        # rule 4: a version that closes one must be offered, even one not usually weighed
-        for target in package.every:
-            if target[0] > current and exposed & ~target[1]:
-                closing[target[0]] = gain(target)
-                break
-    return (closing, True) if closing else (other, False)
-
-
-def _pairs(day, deployments, releases, advisories, exposures, freezes):
-    """Every pair with something worth doing today, as (deployment id, package, options,
-    closes), in a fixed order, and the `_Package` of each package."""
+def _sites(day, deployments, releases, advisories, exposures, freezes):
+    """A `Site` for every deployment that may be upgraded today, each package's `_Package`,
+    and the packages that some requirement names or comes from."""
     known = {}         # package -> [(advisory id, advisory)]
     for advisory_id in sorted(advisories):
         advisory = advisories[advisory_id]
@@ -245,29 +237,50 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes):
     release_count = sum(len(rows) for rows in releases.values())
 
     packages = {}
-    for package in runs:
+    for package in sorted(runs):
         share = (runs[package] + 1) / (total_runs + release_count)
         future = PARAMS["future"] * 65 * advisories_per_day * share
         packages[package] = _Package(package[0], releases.get(package, {}),
                                      known.get(package, []), future, day)
 
+    linked = set()
+    for package, info in packages.items():
+        rows = releases.get(package, {})
+        for position, key in enumerate(info.ordered):
+            wanted = rows[key].get("requires")
+            if not wanted:
+                continue
+            found = []
+            for row in wanted:
+                needed = (package[0], row["package"])
+                other = packages.get(needed)
+                if other is None:         # nobody runs it: the requirement cannot hold
+                    found.append((needed, 0, 0))
+                else:
+                    found.append((needed, *_span(other.ordered, package[0], row["range"])))
+                    linked.add(needed)
+            info.requires[position] = tuple(found)
+            linked.add(package)
+
     weights = {}       # (advisory id, fix-by, days) -> expected weight
-    pairs = []
+    sites = []
     for deployment_id in sorted(deployments):
         deployment = deployments[deployment_id]
         frozen = freezes.get(deployment_id, ())
         if day % 7 not in deployment["windows"] or _frozen(frozen, day):
             continue
-        criticality = deployment["criticality"] ** PARAMS["criticality"]
+        current = {}
+        for name, running in sorted(deployment["packages"].items()):
+            position = packages[name].position.get(versions.key(name[0], running))
+            if position is not None:
+                current[name] = position
+        site = Site(deployment_id, packages, current,
+                    deployment["criticality"] ** PARAMS["criticality"])
         gap = _gap(deployment["windows"], frozen, day)
         days = max(1, int(round(PARAMS["gap"] * gap)) + PARAMS["horizon"])
-        for name, running in sorted(deployment["packages"].items()):
-            package = packages[name]
-            current = package.position.get(versions.key(name[0], running))
-            if current is None:
-                continue
+        for name in current:
             values, exposed = [], 0
-            for n, (advisory_id, advisory) in enumerate(package.rows):
+            for n, (advisory_id, advisory) in enumerate(packages[name].rows):
                 opened = exposures.get((deployment_id, advisory_id))
                 if opened is not None:
                     exposed |= 1 << n
@@ -277,96 +290,335 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes):
                     value = weights[advisory_id, fix_by, days] = _expected(advisory, day, fix_by,
                                                                            days)
                 values.append(value)
-            options, closes = _options(package, current, exposed, values, criticality)
-            if options:
-                pairs.append((deployment_id, name, options, closes))
-    return pairs, packages
+            site.values[name] = values
+            if exposed:
+                site.exposed[name] = exposed
+        sites.append(site)
+    return sites, packages, linked
 
 
-class _Slots:
-    """Fills the day's slots. A *group* is what one slot buys."""
+class _Planner:
+    """Buys groups and hands out moves. A group is `(package, position, deployment id or "")`;
+    the last is set only for `plain`, whose upgrades each take a slot of their own."""
 
-    def __init__(self, pairs):
-        self.pairs = pairs
-        self.groups = {}                    # group -> [(pair number, gain)]
-        for number, (deployment_id, package, options, _) in enumerate(pairs):
-            if package[0] == "plain":       # one upgrade to the best version
-                index = max(options, key=lambda i: (options[i], i))
-                self.groups[(package, index, deployment_id)] = [(number, options[index])]
+    def __init__(self, sites, linked, slots):
+        self.sites, self.linked, self.slots = sites, linked, slots
+        self.started = time.monotonic()
+        self.bought = set()
+        self.moves = [[] for _ in sites]        # per site: [(move, groups)]
+        self.known = [set() for _ in sites]     # per site: the groups of the moves it has
+        self.with_group = {}                    # group -> [(site number, move number)]
+        self.sets = {}                          # groups still to buy -> {site: [move number]}
+        self.heap = []
+        self.stale = set()                      # sets whose place in the heap is out of date
+        self.common = {}                        # (package, position) -> gain over the fleet
+        self.runners = {}                       # package -> [site number]
+        for number, site in enumerate(sites):
+            for package in site.current:
+                self.runners.setdefault(package, []).append(number)
+
+    def late(self):
+        return time.monotonic() - self.started > _SECONDS
+
+    def group(self, site, package, position):
+        return (package, position, site.id if package[0] == "plain" else "")
+
+    def groups(self, site, move):
+        return frozenset(self.group(site, p, v) for p, v in move.items())
+
+    def used(self):
+        return {self.group(site, p, v) for site in self.sites for p, v in site.upgrades.items()}
+
+    # ---- building moves ---------------------------------------------------------------
+
+    def fleet_gain(self, package, position):
+        """What moving `package` to `position` is worth over every site that could. Companions
+        are chosen by it, so that sites agree on them and share their slots."""
+        found = self.common.get((package, position))
+        if found is None:
+            found = self.common[package, position] = sum(
+                max(0.0, self.sites[n].gain(package, position))
+                for n in self.runners.get(package, ())
+                if self.sites[n].current[package] < position)
+        return found
+
+    def options(self, site):
+        cache = {}
+
+        def ordered(package):
+            found = cache.get(package)
+            if found is None:
+                found = cache[package] = sorted(
+                    site.newer(package),
+                    key=lambda v: (self.group(site, package, v) not in self.bought,
+                                   -self.fleet_gain(package, v), -site.gain(package, v), -v))
+            return found
+        return ordered
+
+    def add_moves(self, number, package, positions, options):
+        site = self.sites[number]
+        for position in positions:
+            if package in self.linked:
+                found = solutions(site, {package: position}, {}, options, _WAYS, _NODES)
             else:
-                for index, gain in options.items():
-                    self.groups.setdefault((package, index, ""), []).append((number, gain))
+                found = [{package: position}]
+            for move in found:
+                groups = self.groups(site, move)
+                if groups in self.known[number]:
+                    continue
+                self.known[number].add(groups)
+                self.moves[number].append((move, groups))
+                index = len(self.moves[number]) - 1
+                for group in groups:
+                    self.with_group.setdefault(group, []).append((number, index))
+                self.file(number, index)
 
-    def worth(self, group, gained):
-        """What taking `group` adds to `gained` ({pair number: gain served}): pairs newly
-        able to close an exposure first count towards rule 4, then the gain."""
-        closers, gain = 0, 0.0
-        for number, value in self.groups[group]:
-            have = gained.get(number)
-            if have is None:
-                closers += self.pairs[number][3]
-                gain += max(value, 0.0)
-            elif value > have:
-                gain += value - have
-        return gain, closers
+    def file(self, number, index):
+        """List a move under the groups it still needs."""
+        rest = self.moves[number][index][1] - self.bought
+        if rest and len(rest) <= self.slots - len(self.bought):
+            self.sets.setdefault(rest, {}).setdefault(number, []).append(index)
+            self.stale.add(rest)
 
-    def serve(self, group, gained):
-        for number, value in self.groups[group]:
-            if number not in gained or value > gained[number]:
-                gained[number] = value
+    def start(self):
+        for number, site in enumerate(self.sites):
+            options = self.options(site)
+            for package in site.current:
+                exposed = site.exposed.get(package, 0)
+                targets = (site.newer(package) if package in self.linked else
+                           [v for v in site.packages[package].worthwhile
+                            if v > site.current[package]])
+                closing = [v for v in targets if site.closes(package, v)] if exposed else []
+                if exposed and not closing:
+                    closing = [v for v in site.newer(package) if site.closes(package, v)]
+                pool = closing or [v for v in targets if site.gain(package, v) > 0]
+                if not pool or (not closing and self.late()):
+                    continue
+                if package[0] == "plain" and package not in self.linked:
+                    roots = [max(pool, key=lambda v: (site.gain(package, v), v))]
+                else:
+                    roots = sorted(pool, key=lambda v: (-site.gain(package, v), -v))[:_ROOTS]
+                    widest = max(pool, key=lambda v: (self.fleet_gain(package, v), v))
+                    if widest not in roots:
+                        roots.append(widest)
+                self.add_moves(number, package, roots, options)
 
-    def fill(self, chosen, slots):
-        """Add groups to `chosen` until `slots` are taken or nothing adds anything."""
-        gained = {}
-        for group in chosen:
-            self.serve(group, gained)
-        heap = []
-        for group in self.groups:
-            if group not in chosen:
-                gain, closers = self.worth(group, gained)
-                if gain > 0 or closers:
-                    heap.append((-gain, -closers, group))
-        heapq.heapify(heap)
-        while heap and len(chosen) < slots:
-            _, _, group = heapq.heappop(heap)
-            gain, closers = self.worth(group, gained)      # it only shrinks as groups are taken
-            if not gain > 0 and not closers:
-                continue
-            if heap and (-gain, -closers, group) > heap[0]:
-                heapq.heappush(heap, (-gain, -closers, group))
-                continue
-            chosen.add(group)
-            self.serve(group, gained)
+    # ---- buying -----------------------------------------------------------------------
 
-    def assign(self, chosen):
-        """{pair number: group}: the best version the chosen groups offer each pair."""
+    def delta(self, site, move):
+        """What making `move` part of the site's upgrades adds, or None if it may not be."""
+        upgrades = site.upgrades
+        gain = 0.0
+        for package, position in move.items():
+            have = upgrades.get(package)
+            gain += site.gain(package, position)
+            if have is not None:
+                gain -= site.gain(package, have)
+                if site.closes(package, have) and not site.closes(package, position):
+                    return None
+        if upgrades and site.broken({**upgrades, **move}) is not None:
+            return None
+        return gain
+
+    def worth(self, groups):
+        """What buying `groups` adds over all sites."""
+        if len(groups) <= _WHOLE_SUBSETS:
+            inside = [frozenset(part) for size in range(1, len(groups) + 1)
+                      for part in combinations(groups, size)]
+        else:
+            inside = [groups, *(frozenset((group,)) for group in groups)]
         best = {}
-        for group in sorted(chosen):
-            for number, value in self.groups[group]:
-                if number not in best or (value, group[1]) > best[number][:2]:
-                    best[number] = (value, group[1], group)
-        return {number: entry[2] for number, entry in best.items()}
+        for part in inside:
+            for number, indices in self.sets.get(part, {}).items():
+                site = self.sites[number]
+                for index in indices:
+                    gain = self.delta(site, self.moves[number][index][0])
+                    if gain is not None and gain > best.get(number, 0.0):
+                        best[number] = gain
+        return sum(best[number] for number in sorted(best))
+
+    def rank(self, groups):
+        return self.worth(groups) / len(groups) ** PARAMS["share"]
+
+    def push(self):
+        for groups in sorted(self.stale, key=sorted):
+            if groups in self.sets:
+                score = self.rank(groups)
+                if score > 0:
+                    heapq.heappush(self.heap, (-score, sorted(groups), groups))
+        self.stale.clear()
+
+    def improve(self, number):
+        """Give a site every move whose groups are all bought, best first."""
+        site = self.sites[number]
+        while True:
+            best, chosen = 1e-9, None
+            for move, groups in self.moves[number]:
+                if groups <= self.bought:
+                    gain = self.delta(site, move)
+                    if gain is not None and gain > best:
+                        best, chosen = gain, move
+            if chosen is None:
+                return
+            site.upgrades.update(chosen)
+
+    def buy(self, groups):
+        self.bought |= groups
+        touched = {}
+        for group in sorted(groups):
+            for number, index in self.with_group.get(group, ()):
+                touched.setdefault(number, set()).add(index)
+        for group in groups:
+            self.sets.pop(frozenset((group,)), None)
+        self.sets.pop(groups, None)
+        for number in sorted(touched):
+            for index in sorted(touched[number]):
+                self.file(number, index)
+        # a newly bought version is now offered to every site that could use it
+        for package, position, only in sorted(groups):
+            if only:
+                continue
+            for number in self.runners.get(package, ()):
+                site = self.sites[number]
+                if site.current[package] < position and not self.late():
+                    self.add_moves(number, package, [position], self.options(site))
+                    touched.setdefault(number, set())
+        for number in sorted(touched):
+            self.improve(number)
+        self.push()
+
+    def fill(self):
+        self.push()
+        while self.heap and len(self.bought) < self.slots:
+            _, order, groups = heapq.heappop(self.heap)
+            if groups not in self.sets or len(groups) > self.slots - len(self.bought) \
+                    or groups & self.bought:
+                continue
+            score = self.rank(groups)
+            if not score > 0:
+                continue
+            if self.heap and (-score, order) > self.heap[0][:2]:
+                heapq.heappush(self.heap, (-score, order, groups))
+                continue
+            self.buy(groups)
+
+    def refill(self):
+        """Give back the slots of groups no upgrade uses any more, and buy again."""
+        for _ in range(3):
+            used = self.used()
+            if used == self.bought:
+                return
+            self.bought = used
+            self.sets, self.heap, self.stale = {}, [], set()
+            for number, moves in enumerate(self.moves):
+                for index in range(len(moves)):
+                    self.file(number, index)
+            for number in range(len(self.sites)):
+                self.improve(number)
+            if self.late():
+                break
+            self.fill()
+        self.bought = self.used()
+
+    # ---- rule 4 -----------------------------------------------------------------------
+
+    def closing(self, site, package, used):
+        """The best set of further upgrades of `site` that closes an exposure of `package`
+        and fits in the slots left, or None. Versions that no requirement, advisory of this
+        site or bought group tells apart are tried once."""
+        def signature(name, position):
+            info = site.packages[name]
+            holds = tuple(first <= position < end for _, first, end in site.required_of(name))
+            holds += tuple(first <= position < end
+                           for other in site.current for row in site.packages[other].requires
+                           for needed, first, end in row if needed == name)
+            return (info.requires[position], holds, self.group(site, name, position) in used)
+
+        cache = {}
+
+        def options(name):
+            found = cache.get(name)
+            if found is None:
+                if name in site.upgrades:
+                    found = cache[name] = []
+                else:
+                    kinds = {}
+                    for position in sorted(site.newer(name), key=lambda v: (-site.gain(name, v), -v)):
+                        kinds.setdefault(signature(name, position), position)
+                    found = cache[name] = sorted(
+                        kinds.values(),
+                        key=lambda v: (self.group(site, name, v) not in used,
+                                       -site.gain(name, v), -v))
+            return found
+
+        kinds = {}
+        for position in sorted(site.newer(package), key=lambda v: (-site.gain(package, v), -v)):
+            if site.closes(package, position):
+                kinds.setdefault(signature(package, position), position)
+        best = None
+        for position in sorted(kinds.values(), key=lambda v: (-site.gain(package, v), -v)):
+            limit = 8 if package in self.linked else 1
+            for found in solutions(site, {package: position}, site.upgrades, options, limit,
+                                   _EXACT_NODES):
+                extra = len(used | self.groups(site, found)) - len(used)
+                if len(used) + extra > self.slots:
+                    continue
+                rank = (-extra, sum(site.gain(p, v) for p, v in found.items()))
+                if best is None or rank > best[0]:
+                    best = (rank, found)
+        return best and best[1]
+
+    def complete(self):
+        """Add what rule 4 still asks for."""
+        hopeless = set()           # (site number, package) with nothing to add
+        while True:
+            used = self.used()
+            added = False
+            # the most pressing pairs take the free slots first
+            pairs = sorted(
+                ((-sum(site.values[package][n]
+                       for n in site.packages[package].holding(mask)) * site.criticality,
+                  number, package)
+                 for number, site in enumerate(self.sites)
+                 for package, mask in site.exposed.items()
+                 if package not in site.upgrades and (number, package) not in hopeless))
+            for _, number, package in pairs:
+                site = self.sites[number]
+                if package in site.upgrades:
+                    continue
+                if time.monotonic() - self.started > _SECONDS + 0.2:
+                    return
+                found = self.closing(site, package, used)
+                if found is None:
+                    hopeless.add((number, package))
+                    continue
+                site.upgrades.update(found)
+                hopeless -= {(number, other) for other in site.current}
+                before = len(used)
+                used |= self.groups(site, found)
+                added = True
+                if len(used) != before:
+                    hopeless.clear()       # versions now bought cost others nothing
+            if not added:
+                return
 
 
 def plan(day, slots, deployments, releases, advisories, exposures, freezes):
     """The upgrades of `day`'s plan."""
     if slots <= 0:
         return []
-    pairs, packages = _pairs(day, deployments, releases, advisories, exposures, freezes)
-    filler = _Slots(pairs)
-    chosen = set()
-    while True:
-        filler.fill(chosen, slots)
-        assigned = filler.assign(chosen)
-        used = set(assigned.values())
-        if used == chosen:
-            break
-        chosen = used          # a later group took over all of an earlier one's pairs
+    started = time.monotonic()
+    sites, packages, linked = _sites(day, deployments, releases, advisories, exposures, freezes)
+    planner = _Planner(sites, linked, slots)
+    planner.started = started
+    planner.start()
+    planner.fill()
+    planner.refill()
+    planner.complete()
 
     upgrades = []
-    for number in sorted(assigned):
-        deployment_id, name, _, _ = pairs[number]
-        upgrades.append({"deployment_id": deployment_id, "ecosystem": name[0],
-                         "package": name[1],
-                         "version": packages[name].texts[assigned[number][1]]})
+    for site in sites:
+        for name, position in sorted(site.upgrades.items()):
+            upgrades.append({"deployment_id": site.id, "ecosystem": name[0], "package": name[1],
+                             "version": packages[name].texts[position]})
     return upgrades
