@@ -56,12 +56,13 @@ PARAMS = {
     "share": 0.8,         # exponent on the slots a set of groups takes, when ranking it
     "blocked": 0.15,      # gain factor for a team that seems unable to carry out upgrades
     "evidence": 3,        # days back a plan still says whether a team is carrying them out
-    "probe": 2,           # upgrades of a team, none reported done, before it is doubted
+    "probe": 1,           # upgrades of a team, none reported done, before it is doubted
     "retry": 0.3,         # gain factor for an upgrade planned before and not reported done:
                           # it failed, or the report of it is late
     "memory": 10,         # days such an upgrade is remembered
     "accept": 0.1,        # daily chance a team accepts a low-severity exposure open a week
     "delay": 10.0,        # mean days from publication to the exploit flag
+    "amend": 0.2,         # chance a recent advisory's first fixed version is amended to later
 }
 
 _BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
@@ -69,6 +70,7 @@ _EXPLOITED = 10
 _OVERDUE = 5
 _ACCEPTABLE = 40          # the severity below which teams accept risk rather than upgrade
 _ACCEPT_AFTER = 7         # days an exposure is open before they do
+_AMENDED_WITHIN = 20      # days after publication that amendments arrive
 _LOOK_AHEAD = 35          # days searched for a deployment's next chance to upgrade
 _MOST_TARGETS = 32        # versions of one package weighed per pair; keeps planning inside 1 s
 _ROOTS = 4                # versions of one pair that moves are built around
@@ -195,16 +197,23 @@ class _Package:
         self.rows = rows                  # [(advisory id, advisory)]
         self.later = [future * chance for chance in _covered_chances(count)]
         self.pending = PARAMS["pending"]
+        self.amend = PARAMS["amend"]
         self.live = [i for i in range(count - 1, -1, -1) if not releases[ordered[i]]["yanked"]]
         self.requires = [()] * count      # filled in once every package is built
         self.all_requirements = []        # every requirement any release of it has
         self._holding = {}
 
         changes = [0] * (count + 1)       # which advisories start or stop holding at a release
+        # position -> the recent advisories it is the first fixed version of, with newer
+        # releases an amendment could move the fix to
+        self.edges = {}
         for n, (_, advisory) in enumerate(rows):
+            recent = day - advisory["published_day"] <= _AMENDED_WITHIN
             for first, end in _spans(ordered, ecosystem, advisory["ranges"]):
                 changes[first] ^= 1 << n
                 changes[end] ^= 1 << n
+                if recent and end < count - 1:
+                    self.edges.setdefault(end, []).append(n)
         holding, masks = 0, []
         for index in range(count):
             holding ^= changes[index]

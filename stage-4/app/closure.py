@@ -38,6 +38,8 @@ class Site:
             removed = info.later[current] - info.later[position]
             removed += sum(values[n] for n in info.holding(self.exposed.get(package, 0)))
             removed -= sum(values[n] for n in info.inside(position))
+            if info.amend:
+                removed -= info.amend * sum(values[n] for n in info.edges.get(position, ()))
             found = self.criticality * self.doubt.get(package, 1.0) * removed
             if found > 0 and info.masks[position] & info.awaited:
                 found *= info.pending
