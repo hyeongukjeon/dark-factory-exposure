@@ -1,0 +1,141 @@
+"""The journal on disk, and the export document made from it (spec §2, §13).
+
+The journal is one JSON record per line: a reset, then every accepted change and every
+refusal that has to be remembered. A record is written to the file before it is applied,
+and the file is synced before the response is sent.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import threading
+import zlib
+
+from .state import State
+
+FORMAT = "exposure-export-1"
+# Marks documents this service produced. It has to be the same in every instance.
+_SEAL = b"exposure-state-transfer-seal-v1"
+
+
+class BadDocument(Exception):
+    """An import of a document the service did not produce."""
+
+
+def encode(record: dict) -> bytes:
+    return json.dumps(record, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def replay(data: bytes) -> State:
+    state = State()
+    for line in data.splitlines():
+        state.apply(json.loads(line))
+    return state
+
+
+class Journal:
+    """An append-only file. `append` is called under the caller's state lock; `sync` is not,
+    so that requests in flight share one disk sync."""
+
+    def __init__(self, path: str):
+        self.fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        self.size = os.fstat(self.fd).st_size
+        self.synced = 0
+        self._syncing = threading.Lock()
+
+    def __del__(self):
+        os.close(self.fd)
+
+    def append(self, line: bytes) -> int:
+        view = memoryview(line)
+        try:
+            while view:
+                view = view[os.write(self.fd, view):]
+        except OSError:
+            os.ftruncate(self.fd, self.size)   # leave no half record behind
+            raise
+        self.size += len(line)
+        return self.size
+
+    def sync(self, upto: int):
+        with self._syncing:
+            if self.synced < upto:
+                size = self.size
+                os.fdatasync(self.fd)
+                self.synced = size
+
+    def read(self, size: int) -> bytes:
+        chunks, offset = [], 0
+        while offset < size:
+            chunk = os.pread(self.fd, size - offset, offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        return b"".join(chunks)
+
+
+def _sync_directory(path: str):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class Store:
+    def __init__(self, directory: str):
+        os.makedirs(directory, exist_ok=True)
+        self.directory = directory
+        self.path = os.path.join(directory, "journal")
+
+    def load(self):
+        """The state and journal left by the last run."""
+        try:
+            with open(self.path, "rb") as handle:
+                data = handle.read()
+        except FileNotFoundError:
+            data = b""
+        whole = data.rfind(b"\n") + 1
+        if whole < len(data):          # a record cut off by a kill: it was never answered
+            os.truncate(self.path, whole)
+        state = replay(data[:whole])
+        journal = Journal(self.path)
+        os.fsync(journal.fd)
+        _sync_directory(self.directory)
+        return state, journal
+
+    def replace(self, data: bytes) -> Journal:
+        """Make `data` the whole journal, atomically and durably."""
+        temporary = self.path + ".new"
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, self.path)
+        _sync_directory(self.directory)
+        journal = Journal(self.path)
+        journal.synced = journal.size
+        return journal
+
+
+def _mac(data: str) -> str:
+    return hmac.new(_SEAL, data.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def document(journal: bytes) -> bytes:
+    """The export document of a journal."""
+    data = base64.b64encode(zlib.compress(journal, 1)).decode("ascii")
+    return json.dumps({"format": FORMAT, "data": data, "mac": _mac(data)}).encode("ascii")
+
+
+def open_document(body) -> bytes:
+    """The journal inside a parsed export document."""
+    if (not isinstance(body, dict) or set(body) != {"format", "data", "mac"}
+            or body["format"] != FORMAT or not isinstance(body["data"], str)
+            or not isinstance(body["mac"], str) or not body["data"].isascii()
+            or not body["mac"].isascii()
+            or not hmac.compare_digest(_mac(body["data"]), body["mac"])):
+        raise BadDocument("not a document this service produced")
+    return zlib.decompress(base64.b64decode(body["data"]))
