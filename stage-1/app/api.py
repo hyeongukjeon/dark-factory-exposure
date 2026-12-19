@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote
 from . import validate
 from .planner import plan
 from .state import State
-from .store import BadDocument, Store, document, encode, open_document, replay
+from .store import BadDocument, Store, encode, open_document, replay
 
 
 class Refusal(Exception):
@@ -157,6 +157,7 @@ class Api:
                 upto = journal.append(encode(record))
                 self.state.apply(record)
         journal.sync(upto)
+        journal.pack()
         return status, response.encode("ascii")
 
     def release(self, request):
@@ -314,7 +315,7 @@ class Api:
     def export(self, request):
         with self.lock:
             journal, size = self.journal, self.journal.size
-        return 200, document(journal.read(size))
+        return 200, journal.document(size)
 
     def import_(self, request):
         try:

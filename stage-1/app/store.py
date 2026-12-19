@@ -15,6 +15,9 @@ import zlib
 from .state import State
 
 FORMAT = "exposure-export-1"
+# The journal is compressed a piece at a time as it grows, so that an export (held to the 1 s
+# limit) only has the last piece left to do.
+CHUNK = 1 << 20
 # Marks documents this service produced. It has to be the same in every instance.
 _SEAL = b"exposure-state-transfer-seal-v1"
 
@@ -43,6 +46,8 @@ class Journal:
         self.size = os.fstat(self.fd).st_size
         self.synced = 0
         self._syncing = threading.Lock()
+        self._packed: list = []      # base64 of each compressed whole chunk, in order
+        self._packing = threading.Lock()
 
     def __del__(self):
         os.close(self.fd)
@@ -65,15 +70,32 @@ class Journal:
                 os.fdatasync(self.fd)
                 self.synced = size
 
-    def read(self, size: int) -> bytes:
-        chunks, offset = [], 0
-        while offset < size:
-            chunk = os.pread(self.fd, size - offset, offset)
+    def read(self, start: int, end: int) -> bytes:
+        chunks, offset = [], start
+        while offset < end:
+            chunk = os.pread(self.fd, end - offset, offset)
             if not chunk:
                 break
             chunks.append(chunk)
             offset += len(chunk)
         return b"".join(chunks)
+
+    def pack(self):
+        """Compress every whole chunk not yet compressed."""
+        if self.size < (len(self._packed) + 1) * CHUNK:
+            return
+        with self._packing:
+            while self.size >= (len(self._packed) + 1) * CHUNK:
+                start = len(self._packed) * CHUNK
+                self._packed.append(_pack(self.read(start, start + CHUNK)))
+
+    def document(self, size: int) -> bytes:
+        """The export document of the first `size` bytes."""
+        self.pack()
+        pieces = self._packed[:size // CHUNK]
+        if size % CHUNK:
+            pieces = pieces + [_pack(self.read(size - size % CHUNK, size))]
+        return json.dumps({"format": FORMAT, "data": pieces, "mac": _mac(pieces)}).encode("ascii")
 
 
 def _sync_directory(path: str):
@@ -104,6 +126,7 @@ class Store:
         journal = Journal(self.path)
         os.fsync(journal.fd)
         _sync_directory(self.directory)
+        journal.pack()
         return state, journal
 
     def replace(self, data: bytes) -> Journal:
@@ -117,25 +140,27 @@ class Store:
         _sync_directory(self.directory)
         journal = Journal(self.path)
         journal.synced = journal.size
+        journal.pack()
         return journal
 
 
-def _mac(data: str) -> str:
-    return hmac.new(_SEAL, data.encode("ascii"), hashlib.sha256).hexdigest()
+def _pack(chunk: bytes) -> str:
+    return base64.b64encode(zlib.compress(chunk, 1)).decode("ascii")
 
 
-def document(journal: bytes) -> bytes:
-    """The export document of a journal."""
-    data = base64.b64encode(zlib.compress(journal, 1)).decode("ascii")
-    return json.dumps({"format": FORMAT, "data": data, "mac": _mac(data)}).encode("ascii")
+def _mac(pieces: list) -> str:
+    mac = hmac.new(_SEAL, digestmod=hashlib.sha256)
+    for piece in pieces:
+        mac.update(piece.encode("ascii") + b"\n")
+    return mac.hexdigest()
 
 
 def open_document(body) -> bytes:
     """The journal inside a parsed export document."""
     if (not isinstance(body, dict) or set(body) != {"format", "data", "mac"}
-            or body["format"] != FORMAT or not isinstance(body["data"], str)
-            or not isinstance(body["mac"], str) or not body["data"].isascii()
-            or not body["mac"].isascii()
+            or body["format"] != FORMAT or not isinstance(body["data"], list)
+            or not all(isinstance(piece, str) and piece.isascii() for piece in body["data"])
+            or not isinstance(body["mac"], str) or not body["mac"].isascii()
             or not hmac.compare_digest(_mac(body["data"]), body["mac"])):
         raise BadDocument("not a document this service produced")
-    return zlib.decompress(base64.b64decode(body["data"]))
+    return b"".join(zlib.decompress(base64.b64decode(piece)) for piece in body["data"])
