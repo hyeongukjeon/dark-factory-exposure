@@ -28,6 +28,7 @@ offered such versions, and slots are filled until every such pair is served or n
 import functools
 import heapq
 import math
+from bisect import bisect_left
 
 from . import versions
 
@@ -47,20 +48,41 @@ _EXPLOITED = 10
 _OVERDUE = 5
 _MEAN_EXPLOIT_DELAY = 10.0
 _LOOK_AHEAD = 35          # days searched for a deployment's next chance to upgrade
+_MOST_TARGETS = 32        # versions of one package weighed per pair; keeps planning inside 1 s
 
 
 def _fix_by(opened_day, severity):
     return opened_day + next(days for floor, days in _BANDS if severity >= floor)
 
 
-def _bounds(ecosystem, ranges):
-    return [tuple(None if row[end] is None else versions.key(ecosystem, row[end])
-                  for end in ("introduced", "fixed")) for row in ranges]
+def _bits(mask):
+    """The positions of the bits set in `mask`."""
+    found = []
+    while mask:
+        low = mask & -mask
+        found.append(low.bit_length() - 1)
+        mask ^= low
+    return found
 
 
-def _inside(key, bounds):
-    return any((low is None or key >= low) and (high is None or key < high)
-               for low, high in bounds)
+def _spans(ordered, ecosystem, ranges):
+    """The releases inside `ranges`, as merged [first, end) positions in `ordered`."""
+    spans = []
+    for row in ranges:
+        low, high = (None if row[end] is None else versions.key(ecosystem, row[end])
+                     for end in ("introduced", "fixed"))
+        first = 0 if low is None else bisect_left(ordered, low)
+        end = len(ordered) if high is None else bisect_left(ordered, high)
+        if first < end:
+            spans.append([first, end])
+    spans.sort()
+    merged = []
+    for first, end in spans:
+        if merged and first <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([first, end])
+    return merged
 
 
 def _exploit_chance(advisory, day):
@@ -90,17 +112,20 @@ def _expected(advisory, day, fix_by, days):
     return advisory["severity"] * total
 
 
-@functools.lru_cache(maxsize=65536)
-def _covered_chance(index, count):
-    """The chance a future advisory's range holds the release `index` (0 is the oldest) of a
-    package with `count` releases: ranges usually start early and end at some later release,
+@functools.lru_cache(maxsize=4096)
+def _covered_chances(count):
+    """For each of a package's `count` releases (0 is the oldest), the chance a future
+    advisory's range holds it: ranges usually start early and end at some later release,
     sometimes one not out yet."""
     starts = max(1, count - 2)
-    released, pending = 0.0, 0.0
-    for start in range(min(index, starts - 1) + 1):
-        released += (count - 1 - index) / max(1, count - 1 - start)
-        pending += 1
-    return (0.7 * released + 0.3 * pending) / starts
+    reach = [0.0]
+    for start in range(starts):
+        reach.append(reach[-1] + 1 / max(1, count - 1 - start))
+    chances = []
+    for index in range(count):
+        begun = min(index, starts - 1) + 1
+        chances.append((0.7 * (count - 1 - index) * reach[begun] + 0.3 * begun) / starts)
+    return chances
 
 
 def _frozen(freezes, day):
@@ -116,66 +141,99 @@ def _gap(windows, freezes, day):
 
 
 class _Package:
-    """One package's releases and advisories, in its ecosystem's order."""
+    """One package's releases and advisories, in its ecosystem's order. A set of the
+    package's advisories is a bit mask over `rows`."""
 
-    def __init__(self, releases, rows, future, day):
+    def __init__(self, ecosystem, releases, rows, future, day):
         ordered = sorted(releases)
+        count = len(ordered)
         self.texts = [releases[k]["version"] for k in ordered]
         self.position = {k: i for i, k in enumerate(ordered)}
-        self.rows = rows                  # [(advisory id, advisory, bounds)]
-        count = len(ordered)
-        self.later = [future * _covered_chance(i, count) for i in range(count)]
+        self.rows = rows                  # [(advisory id, advisory)]
+        self.later = [future * chance for chance in _covered_chances(count)]
+
+        changes = [0] * (count + 1)       # which advisories start or stop holding at a release
+        for n, (_, advisory) in enumerate(rows):
+            for first, end in _spans(ordered, ecosystem, advisory["ranges"]):
+                changes[first] ^= 1 << n
+                changes[end] ^= 1 << n
+        holding, masks = 0, []
+        for index in range(count):
+            holding ^= changes[index]
+            masks.append(holding)
+
         # Advisories whose fix is still awaited: recent, and holding even the newest release.
-        self.awaited = frozenset(
-            n for n, (_, advisory, bounds) in enumerate(rows)
-            if ordered and day - advisory["published_day"] <= PARAMS["wait"]
-            and _inside(ordered[-1], bounds))
-        # The versions worth moving to, newest first, as (index, advisories that hold it).
+        self.awaited = 0
+        for n, (_, advisory) in enumerate(rows):
+            if count and day - advisory["published_day"] <= PARAMS["wait"] \
+                    and masks[-1] >> n & 1:
+                self.awaited |= 1 << n
+
+        # The versions worth moving to, newest first, as (index, mask of holding advisories).
         # One is left out when a newer one is held by no advisory that does not hold it too
-        # and is no likelier to be caught later: the newer one always wins.
-        self.targets = []
+        # and is no likelier to be caught later: the newer one always wins. Only the newest
+        # few are compared with, which is enough to prune and keeps this linear.
+        best = []
         for index in range(count - 1, -1, -1):
             if releases[ordered[index]]["yanked"]:
                 continue
-            inside = frozenset(n for n, (_, _, bounds) in enumerate(rows)
-                               if _inside(ordered[index], bounds))
-            if not any(other <= inside and self.later[newer] <= self.later[index]
-                       for newer, other in self.targets):
-                self.targets.append((index, inside))
+            outside, later = ~masks[index], self.later[index]
+            if not any(other & outside == 0 and self.later[newer] <= later
+                       for newer, other in best[:_MOST_TARGETS]):
+                best.append((index, masks[index]))
+        self.every = [(index, mask, _bits(mask)) for index, mask in best]
+        self.targets = self.every
+        if len(self.every) > _MOST_TARGETS:
+            harm = [advisory["severity"] * (1000 + 9 * advisory["likelihood"]) / 1000
+                    for _, advisory in rows]
+            kept = heapq.nsmallest(
+                _MOST_TARGETS, self.every,
+                key=lambda t: (self.later[t[0]] + sum(harm[n] for n in t[2]), -t[0]))
+            self.targets = sorted(kept, reverse=True)
 
 
 def _options(package, current, exposed, values, criticality):
     """{target index: gain} for a pair running release `current`, and whether it can close an
-    open exposure (then only the versions that do are offered)."""
+    open exposure (then only the versions that do are offered). `exposed` is a mask."""
     before = package.later[current]
-    for n in exposed:
+    for n in _bits(exposed):
         before += values[n]
-    closing, other = {}, {}
-    for index, inside in package.targets:           # newest first
-        if index <= current:
-            break
+
+    def gain(target):
+        index, mask, inside = target
         after = package.later[index]
         for n in inside:
             after += values[n]
-        gain = criticality * (before - after)
-        if not inside.isdisjoint(package.awaited):
-            gain *= PARAMS["pending"]
-        if any(n not in inside for n in exposed):
-            closing[index] = gain
-        elif gain > 0:
-            other[index] = gain
+        found = criticality * (before - after)
+        return found * PARAMS["pending"] if mask & package.awaited else found
+
+    closing, other = {}, {}
+    for target in package.targets:           # newest first
+        index, mask, _ = target
+        if index <= current:
+            break
+        if exposed & ~mask:
+            closing[index] = gain(target)
+        else:
+            found = gain(target)
+            if found > 0:
+                other[index] = found
+    if exposed and not closing and package.targets is not package.every:
+        # rule 4: a version that closes one must be offered, even one not usually weighed
+        for target in package.every:
+            if target[0] > current and exposed & ~target[1]:
+                closing[target[0]] = gain(target)
+                break
     return (closing, True) if closing else (other, False)
 
 
 def _pairs(day, deployments, releases, advisories, exposures, freezes):
     """Every pair with something worth doing today, as (deployment id, package, options,
     closes), in a fixed order, and the `_Package` of each package."""
-    known = {}         # package -> [(advisory id, advisory, bounds)]
+    known = {}         # package -> [(advisory id, advisory)]
     for advisory_id in sorted(advisories):
         advisory = advisories[advisory_id]
-        package = advisory["package"]
-        known.setdefault(package, []).append(
-            (advisory_id, advisory, _bounds(package[0], advisory["ranges"])))
+        known.setdefault(advisory["package"], []).append((advisory_id, advisory))
 
     runs, total_runs = {}, 0
     for deployment in deployments.values():
@@ -190,8 +248,8 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes):
     for package in runs:
         share = (runs[package] + 1) / (total_runs + release_count)
         future = PARAMS["future"] * 65 * advisories_per_day * share
-        packages[package] = _Package(releases.get(package, {}), known.get(package, []),
-                                     future, day)
+        packages[package] = _Package(package[0], releases.get(package, {}),
+                                     known.get(package, []), future, day)
 
     weights = {}       # (advisory id, fix-by, days) -> expected weight
     pairs = []
@@ -208,11 +266,11 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes):
             current = package.position.get(versions.key(name[0], running))
             if current is None:
                 continue
-            values, exposed = [], []
-            for n, (advisory_id, advisory, _) in enumerate(package.rows):
+            values, exposed = [], 0
+            for n, (advisory_id, advisory) in enumerate(package.rows):
                 opened = exposures.get((deployment_id, advisory_id))
                 if opened is not None:
-                    exposed.append(n)
+                    exposed |= 1 << n
                 fix_by = _fix_by(day if opened is None else opened, advisory["severity"])
                 value = weights.get((advisory_id, fix_by, days))
                 if value is None:
