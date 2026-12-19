@@ -11,6 +11,7 @@ candidate with such a version, so a plan shorter than `slots` contains all of th
 `plan` is a pure, deterministic function of its arguments; their iteration order never matters.
 """
 import functools
+import heapq
 import math
 import re
 
@@ -95,15 +96,23 @@ def _gap(windows, day):
     return min((window - day - 1) % 7 + 1 for window in windows)
 
 
+def _targets(rows, keys, future):
+    """The versions of a package worth upgrading to, newest first, as (index, advisories that
+    hold it, future risk). A version is left out when a newer one is held by no advisory that
+    does not hold it too and is no likelier to be caught later: the newer one always wins."""
+    kept = []
+    for index in range(len(keys) - 1, -1, -1):
+        inside = frozenset(n for n, (_, _, ranges) in enumerate(rows) if _inside(keys[index], ranges))
+        later = future * _covered_chance(index, len(keys))
+        if not any(other <= inside and worth <= later for _, other, worth in kept):
+            kept.append((index, inside, later))
+    return kept
+
+
 def plan(day, slots, deployments, releases, advisories, exposures):
     """The upgrades of `day`'s plan, as {"deployment_id", "package", "version"} rows."""
     if slots <= 0:
         return []
-
-    packages = {}      # package -> (sorted version keys, their texts)
-    for package, versions in releases.items():
-        rows = sorted((_key(text), text) for text in versions)
-        packages[package] = ([k for k, _ in rows], [t for _, t in rows])
 
     known = {}         # package -> [(advisory id, advisory, ranges)]
     for advisory_id in sorted(advisories):
@@ -119,66 +128,66 @@ def plan(day, slots, deployments, releases, advisories, exposures):
     latest_published = max((a["published_day"] for a in advisories.values()), default=0)
     advisories_per_day = len(advisories) / (latest_published + 1)
 
-    holding = {}       # (package, version key) -> indexes into known[package] that contain it
+    packages = {}      # package -> (version texts oldest first, text -> index, targets, awaited)
+    for package in runs:
+        rows_of = sorted((_key(text), text) for text in releases.get(package, ()))
+        keys = [k for k, _ in rows_of]
+        rows = known.get(package, ())
+        share = (runs[package] + 1) / (total_runs + len(releases))
+        future = PARAMS["future"] * 65 * advisories_per_day * share
+        # Advisories whose fix is still awaited: recent, and holding even the newest release.
+        awaited = frozenset(
+            n for n, (_, advisory, ranges) in enumerate(rows)
+            if keys and day - advisory["published_day"] <= PARAMS["wait"]
+            and _inside(keys[-1], ranges))
+        packages[package] = ([t for _, t in rows_of], {t: i for i, (_, t) in enumerate(rows_of)},
+                             _targets(rows, keys, future), awaited, future)
+
+    weights = {}       # (advisory id, fix-by, days) -> expected weight
     candidates = []
-    for deployment_id in sorted(deployments):
-        deployment = deployments[deployment_id]
+    for deployment_id, deployment in deployments.items():
         if day % 7 not in deployment["windows"]:
             continue
-        criticality = deployment["criticality"]
-        gap = _gap(deployment["windows"], day)
-        days = max(1, int(round(PARAMS["gap"] * gap)) + PARAMS["horizon"])
-        cache = {}     # (advisory id, fix-by) -> expected weight
-
-        def expected(advisory_id, advisory, cache=cache, days=days, deployment_id=deployment_id):
-            opened = exposures.get((deployment_id, advisory_id), day)
-            fix_by = _fix_by(opened, advisory["severity"])
-            found = cache.get((advisory_id, fix_by))
-            if found is None:
-                found = cache[(advisory_id, fix_by)] = _expected(advisory, day, fix_by, days)
-            return found
-
-        for package in sorted(deployment["packages"]):
-            current = _key(deployment["packages"][package])
-            keys, texts = packages.get(package, ((), ()))
-            count = len(keys)
-            newer = [i for i in range(count) if keys[i] > current]
-            if not newer:
+        criticality = deployment["criticality"] ** PARAMS["criticality"]
+        days = max(1, int(round(PARAMS["gap"] * _gap(deployment["windows"], day)))
+                   + PARAMS["horizon"])
+        for package, running in deployment["packages"].items():
+            texts, position, targets, awaited, future = packages[package]
+            current = position.get(running)
+            if current is None or current == len(texts) - 1:
                 continue
-            rows = known.get(package, ())
-            exposed = [n for n, (advisory_id, _, _) in enumerate(rows)
-                       if (deployment_id, advisory_id) in exposures]
-            share = (runs.get(package, 0) + 1) / (total_runs + len(packages))
-            future = PARAMS["future"] * 65 * advisories_per_day * share
-
-            def risk(index, key, rows=rows, package=package, count=count, future=future):
-                inside = holding.get((package, key))
-                if inside is None:
-                    inside = holding[(package, key)] = [
-                        n for n, (_, _, ranges) in enumerate(rows) if _inside(key, ranges)]
-                later = future * _covered_chance(index, count)
-                return sum(expected(rows[n][0], rows[n][1]) for n in inside) + later, inside
-
-            index = max(0, sum(1 for k in keys if k <= current) - 1)
-            before = (sum(expected(rows[n][0], rows[n][1]) for n in exposed)
-                      + future * _covered_chance(index, count))
+            values, exposed = [], []
+            for n, (advisory_id, advisory, _) in enumerate(known.get(package, ())):
+                opened = exposures.get((deployment_id, advisory_id))
+                if opened is not None:
+                    exposed.append(n)
+                fix_by = _fix_by(day if opened is None else opened, advisory["severity"])
+                value = weights.get((advisory_id, fix_by, days))
+                if value is None:
+                    value = weights[advisory_id, fix_by, days] = _expected(advisory, day, fix_by,
+                                                                           days)
+                values.append(value)
             best = None
-            for i in reversed(newer):
-                after, inside = risk(i, keys[i])
+            for index, inside, later in targets:       # newest first
+                if index <= current:
+                    break
                 closes = any(n not in inside for n in exposed)
+                after = later
+                for n in inside:
+                    after += values[n]
                 # A version that closes something always beats one that closes nothing.
                 rank = (closes, -after)
                 if best is None or rank > best[0]:
-                    best = (rank, i, after)
-            (closes, _), target, after = best
-            score = criticality ** PARAMS["criticality"] * (before - after)
-            _, left = risk(target, keys[target])
-            if any(day - rows[n][1]["published_day"] <= PARAMS["wait"]
-                   and _inside(keys[-1], rows[n][2]) for n in left):
+                    best = (rank, index, inside, after)
+            (closes, _), target, inside, after = best
+            before = future * _covered_chance(current, len(texts))
+            for n in exposed:
+                before += values[n]
+            score = criticality * (before - after)
+            if not inside.isdisjoint(awaited):
                 score *= PARAMS["pending"]
             if closes or score > 0:
                 candidates.append((-score, deployment_id, package, texts[target]))
 
-    candidates.sort()
     return [{"deployment_id": deployment_id, "package": package, "version": version}
-            for _, deployment_id, package, version in candidates[:slots]]
+            for _, deployment_id, package, version in heapq.nsmallest(slots, candidates)]
