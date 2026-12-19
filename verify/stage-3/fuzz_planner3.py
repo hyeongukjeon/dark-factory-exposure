@@ -9,7 +9,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "stage-3"))
+sys.path.insert(0, os.environ.get("STAGE_DIR") or os.path.join(HERE, "..", "..", "stage-3"))
 from model3 import Model3, fleet2                                        # noqa: E402
 from app import planner, versions                                        # noqa: E402
 

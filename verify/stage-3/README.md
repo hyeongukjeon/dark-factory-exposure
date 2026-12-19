@@ -19,5 +19,9 @@ with Chromium (set `PY` to that interpreter).
 | `as_stage2.py` | pytest plugin to run the `../stage-2` checks against a stage-3 service |
 | `fuzz_planner3.py SEED COUNT SHAPE` | rules 3 and 4 against exhaustive search, planner called directly |
 | `full_planner3.py SHAPE SLOTS` | planner time and rules on full-volume fleets |
+| `stress_planner3.py maze DEPTH \| mid FIRST COUNT` | the planner's node cap and clock against rule 4 |
+| `test_concurrent3.py` | reads and changes beside a plan, one plan a day under a burst |
 
 The two scripts run while the containers are up (`python load3.py tight`).
+
+`STAGE_DIR` points the three planner scripts at another copy of the stage-3 folder.
