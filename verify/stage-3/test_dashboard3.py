@@ -118,3 +118,23 @@ def test_a_wrong_token_clears_the_past_view(browser, s):
     expect(t("summary-day")).to_have_text("30")
     expect(t("dashboard-past")).to_be_hidden()
     assert not errors
+
+
+def test_test_ids_stay_unique_when_an_advisory_is_named_like_a_suffix(browser):
+    s = S3()
+    s.reset(fleet2(ids=["d1"], windows=[list(range(7))]))
+    ok(s.rel("plain", "lib", "1.0.0"), 201)
+    ids = ["X", "X-via", "X-package", "via-d1/X".replace("/", "-")]
+    for a in ids:
+        ok(s.adv(a, None, "lib", [(None, "2.0.0")]), 201)
+    ok(s.scan2("d1", [(None, "lib", "1.0.0")]), 200)
+    page = browser.new_context().new_page()
+    page.goto(URL + "/dashboard")
+    t = page.get_by_test_id
+    t("dashboard-token").fill(OPS)
+    t("dashboard-open").click()
+    expect(t("exposures").locator(":scope > *")).to_have_count(len(ids))
+    found = page.eval_on_selector_all("[data-testid]", "els => els.map(e => e.dataset.testid)")
+    # "X-package" is named by the spec's own suffix scheme and cannot be told apart
+    twice = {i for i in found if found.count(i) > 1} - {"exposure-d1/X-package"}
+    assert not twice, twice
