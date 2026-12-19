@@ -5,6 +5,7 @@ refusal that has to be remembered. A record is written to the file before it is 
 and the file is synced before the response is sent.
 """
 import base64
+import gc
 import hashlib
 import hmac
 import json
@@ -14,7 +15,9 @@ import zlib
 
 from .state import State
 
-FORMAT = "exposure-export-1"
+FORMAT = "exposure-export-3"
+# what the stage-1 and stage-2 services export; such a journal limits how far back reads go
+EARLIER_FORMAT = "exposure-export-1"
 # The journal is compressed a piece at a time as it grows, so that an export (held to the 1 s
 # limit) only has the last piece left to do.
 CHUNK = 1 << 20
@@ -31,10 +34,20 @@ def encode(record: dict) -> bytes:
 
 
 def replay(data: bytes) -> State:
-    state = State()
-    for line in data.splitlines():
-        state.apply(json.loads(line))
-    return state
+    """The state the journal `data` leads to."""
+    # Nothing made here is a reference cycle, and collecting while a long history is built
+    # costs a quarter of the time an import has.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        state = State()
+        for line in data.splitlines():
+            state.apply(json.loads(line))
+        gc.freeze()             # what was built lives on: never worth traversing
+        return state
+    finally:
+        if collecting:
+            gc.enable()
 
 
 class Journal:
@@ -95,7 +108,8 @@ class Journal:
         pieces = self._packed[:size // CHUNK]
         if size % CHUNK:
             pieces = pieces + [_pack(self.read(size - size % CHUNK, size))]
-        return json.dumps({"format": FORMAT, "data": pieces, "mac": _mac(pieces)}).encode("ascii")
+        return json.dumps({"format": FORMAT, "data": pieces,
+                           "mac": _mac(FORMAT, pieces)}).encode("ascii")
 
 
 def _sync_directory(path: str):
@@ -148,19 +162,23 @@ def _pack(chunk: bytes) -> str:
     return base64.b64encode(zlib.compress(chunk, 1)).decode("ascii")
 
 
-def _mac(pieces: list) -> str:
+def _mac(form: str, pieces: list) -> str:
     mac = hmac.new(_SEAL, digestmod=hashlib.sha256)
+    if form != EARLIER_FORMAT:      # earlier services sealed the pieces alone
+        mac.update(form.encode("ascii") + b"\n")
     for piece in pieces:
         mac.update(piece.encode("ascii") + b"\n")
     return mac.hexdigest()
 
 
-def open_document(body) -> bytes:
-    """The journal inside a parsed export document."""
+def open_document(body) -> tuple:
+    """The journal inside a parsed export document, and whether an earlier stage wrote it."""
     if (not isinstance(body, dict) or set(body) != {"format", "data", "mac"}
-            or body["format"] != FORMAT or not isinstance(body["data"], list)
+            or body["format"] not in (FORMAT, EARLIER_FORMAT)
+            or not isinstance(body["data"], list)
             or not all(isinstance(piece, str) and piece.isascii() for piece in body["data"])
             or not isinstance(body["mac"], str) or not body["mac"].isascii()
-            or not hmac.compare_digest(_mac(body["data"]), body["mac"])):
+            or not hmac.compare_digest(_mac(body["format"], body["data"]), body["mac"])):
         raise BadDocument("not a document this service produced")
-    return b"".join(zlib.decompress(base64.b64decode(piece)) for piece in body["data"])
+    data = b"".join(zlib.decompress(base64.b64decode(piece)) for piece in body["data"])
+    return data, body["format"] == EARLIER_FORMAT

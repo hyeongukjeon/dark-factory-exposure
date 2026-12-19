@@ -171,7 +171,7 @@ class Api:
             if versions.key(of, body["version"]) in self.state.releases.get((of, name), ()):
                 raise Refusal(409, "already_released", "this version is already released")
             release = {"ecosystem": of, "package": name, "version": body["version"],
-                       "day": body["day"]}
+                       "day": body["day"], "requires": body.get("requires", [])}
             return {"k": "release", **release}, 201, {"release": release}
         return self.write(request, validate.release_body, action)
 
@@ -188,7 +188,7 @@ class Api:
             yank = {"ecosystem": of, "package": name, "version": release["version"],
                     "day": body["day"]}
             return {"k": "yank", **yank}, 200, {"yank": yank}
-        return self.write(request, validate.release_body, action)
+        return self.write(request, validate.yank_body, action)
 
     def freeze(self, request):
         def action(body):
@@ -300,10 +300,26 @@ class Api:
             answer = dumps({"advisory": self.advisory_record(request.ids[0])})
         return 200, answer.encode("ascii")
 
+    def as_of(self, query: dict):
+        """The day `as_of` names, or None without one. Called with the lock held."""
+        value = query.get("as_of", [None])[0]
+        if value is None:
+            return None
+        if len(value) <= validate.MAX_DIGITS and re.fullmatch(r"[0-9]+", value):
+            day = int(value)
+            if self.state.floor <= day <= self.state.day:
+                return day
+        raise invalid(f"as_of is a day from {self.state.floor} to {self.state.day}")
+
     def get_deployment(self, request):
+        query = parse_qs(request.query, keep_blank_values=True)
+        deployment_id = request.ids[0]
         with self.lock:
-            self.visible(self.caller(request), request.ids[0])
-            answer = dumps({"deployment": self.deployment_record(request.ids[0])})
+            self.visible(self.caller(request), deployment_id)
+            day = self.as_of(query)
+            then = (self.state.deployment_at(deployment_id, day)
+                    if self.state.past(day) else {})
+            answer = dumps({"deployment": self.deployment_record(deployment_id, **then)})
         return 200, answer.encode("ascii")
 
     def exposures(self, request):
@@ -329,13 +345,18 @@ class Api:
             ecosystem = query.get("ecosystem", [None])[0]
             if ecosystem is not None and ecosystem not in versions.ECOSYSTEMS:
                 raise invalid("ecosystem is one of " + ", ".join(versions.ECOSYSTEMS))
-            rows, more = self.state.exposures(deployment_ids, after, int(limit), ecosystem)
+            day = self.as_of(query)
+            rows, more = self.state.exposures(deployment_ids, after, int(limit), ecosystem,
+                                              day)
         return 200, dumps({"exposures": rows, "has_more": more}).encode("ascii")
 
     def summary(self, request):
+        query = parse_qs(request.query, keep_blank_values=True)
         with self.lock:
             self.caller(request)
-            answer = self.state.summary()
+            day = self.as_of(query)
+            answer = (self.state.summary_at(day) if self.state.past(day)
+                      else self.state.summary())
         return 200, dumps(answer).encode("ascii")
 
     # --- test endpoints ---------------------------------------------------------------
@@ -359,10 +380,16 @@ class Api:
 
     def import_(self, request):
         try:
-            data = open_document(validate.parse(request.body))
+            data, earlier = open_document(validate.parse(request.body))
             state: State = replay(data)
         except (validate.Invalid, BadDocument) as exc:
             raise invalid(str(exc)) from exc
+        if earlier:
+            # An earlier stage may have compacted what it knew of the past, so reads go back
+            # no further than its last day. Journalled, to survive restarts and exports.
+            floor = {"k": "floor", "day": state.day}
+            state.apply(floor)
+            data += encode(floor)
         with self.lock:
             self.journal = self.store.replace(data)
             self.state = state

@@ -156,7 +156,40 @@ def reset_body(body):
 
 
 def release_body(body):
-    """A release, and also a yank: the two name a version of a package on a day."""
+    """A release: a version of a package on a day, and what that version requires."""
+    obj(body, ("package", "version", "day"), ("ecosystem", "requires"))
+    of, name = named_package(body)
+    version(body["version"], of)
+    integer(body["day"], 0, name="day")
+    if "requires" in body:
+        requires(body["requires"], (of, name))
+    return body
+
+
+def requires(value, of_package):
+    """Up to 10 requirements, each on another package of the same ecosystem, at most once."""
+    of, own = of_package
+    seen = set()
+    for row in array(value, "requires", high=10):
+        obj(row, ("package", "range"))
+        name = package(row["package"])
+        if name == own or name in seen:
+            raise Invalid("a requirement names another package, once")
+        seen.add(name)
+        version_range(row["range"], of)
+
+
+def version_range(value, of):
+    """A range of spec §3 in the order of ecosystem `of`."""
+    obj(value, ("introduced", "fixed"))
+    low, high = (None if value[end] is None else version(value[end], of)
+                 for end in ("introduced", "fixed"))
+    if low is not None and high is not None and low >= high:
+        raise Invalid("introduced is not older than fixed")
+
+
+def yank_body(body):
+    """A yank names a released version on a day."""
     obj(body, ("package", "version", "day"), ("ecosystem",))
     version(body["version"], named_package(body)[0])
     integer(body["day"], 0, name="day")
@@ -169,11 +202,7 @@ def advisory_body(body):
     ident(body["advisory_id"], "advisory_id")
     of = named_package(body)[0]
     for row in array(body["ranges"], "ranges", low=1, high=10):
-        obj(row, ("introduced", "fixed"))
-        low, high = (None if row[end] is None else version(row[end], of)
-                     for end in ("introduced", "fixed"))
-        if low is not None and high is not None and low >= high:
-            raise Invalid("introduced is not older than fixed")
+        version_range(row, of)
     integer(body["severity"], 0, 100, "severity")
     integer(body["likelihood"], 0, 1000, "likelihood")
     integer(body["day"], 0, name="day")
