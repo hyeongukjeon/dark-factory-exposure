@@ -16,7 +16,9 @@ keep the day on which that became known.
 
 A summary of the past must be quick for any pair of days, so the totals of each past day are kept
 as they were when it ended, per advisory and without the exploit flags (`Totals`). What late scans
-accepted later changed of them is added up (`_overlay`) as far as `known` reaches.
+accepted later changed of them is added up (`_overlay`) as far as `known` reaches. Both are worked
+out when a day ends and travel in the journal (`ended`), so that a restart or an import starts with
+them.
 """
 import heapq
 from bisect import bisect_left, bisect_right
@@ -327,6 +329,29 @@ class State(History):
         """The totals of `day` as it ended: those of the exposures as they were known then."""
         return self._totals(day, lambda deployment_id: self.view(deployment_id, day, day))
 
+    def ended(self) -> dict:
+        """What the journal keeps of the highest day as it ends, to be put in the record that
+        ends it: its totals, and what its late scans added to the totals of earlier days."""
+        day = self.day
+        totals = self._totals(day, self.held.__getitem__)
+        found = {"totals": [totals.count, totals.overdue, totals.risk,
+                            {advisory_id: [number, totals.risk_of[advisory_id]]
+                             for advisory_id, number in totals.open_of.items()}]}
+        if day in self.corrections:
+            found["overlays"] = [[earlier, *self._overlay(earlier, day)]
+                                 for earlier in range(max(0, day - LATE), day)]
+        return found
+
+    def _take_ended(self, found: dict):
+        totals = self.totals[self.day] = Totals()
+        totals.count, totals.overdue, totals.risk, of = found["totals"]
+        for advisory_id, (number, weight) in of.items():
+            totals.open_of[advisory_id] = number
+            totals.risk_of[advisory_id] = weight
+        if "overlays" in found:
+            self.overlays[self.day] = {earlier: tuple(rest)
+                                       for earlier, *rest in found["overlays"]}
+
     def warm(self, day: int):
         """Take the totals of a past day ahead of the first read of it."""
         if day < self.day and day not in self.totals:
@@ -423,16 +448,30 @@ class State(History):
             self.counted[deployment_id] = now, exploited
         self.stale.clear()
 
+    def scan_answer(self, kept: tuple) -> dict:
+        """What differs from the deployment as it now is in what a scan answered, from
+        (deployment id, the scan's moment, criticality and windows then). The rest of the
+        answer is in the timeline, so the response itself need not be kept."""
+        deployment_id, moment, criticality, windows = kept
+        moments, rows = self.scans[deployment_id]
+        _, names, ran = rows[bisect_left(moments, moment)]
+        return {"criticality": criticality, "windows": windows,
+                "packages": dict(zip(names, ran)), "last_scan_day": moment[0]}
+
     # --- records ----------------------------------------------------------------------
 
     def apply(self, record: dict):
         """Carry out one journal record."""
         self.seq += 1
+        if "ended" in record:                   # the day before this record, as it ended
+            self._take_ended(record["ended"])
         getattr(self, "_apply_" + record["k"])(record)
         if record["k"] not in ("reset", "none"):
             self.day = max(self.day, record["day"])
         if "idem" in record:
             caller, key, path, digest, status, response = record["idem"]
+            if isinstance(response, list):      # a scan's, kept short (see `scan_answer`)
+                response = (record["deployment_id"], (record["day"], self.seq), *response)
             self.responses[caller, key] = (path, digest, status, response)
 
     def _apply_none(self, record):

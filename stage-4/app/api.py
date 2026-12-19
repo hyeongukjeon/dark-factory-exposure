@@ -160,7 +160,8 @@ class Api:
         """The common course of the POSTs that carry an idempotency key.
 
         `action(body, *ids)` returns (record, status, response) or raises a `Refusal` for
-        what the state does not allow. `body_check` is what of the body's validity depends on
+        what the state does not allow; a fourth item is what to remember in place of the
+        response, when the state can make it again. `body_check` is what of the body's validity depends on
         the ids in the path; `late` is how far below the highest day this request may be."""
         body, problem, digest = None, None, None
         key = header_text(request.headers, "Idempotency-Key")
@@ -196,6 +197,10 @@ class Api:
                 if (path, earlier) != (request.path_id, digest):
                     raise Refusal(409, "idempotency_key_reuse",
                                   "this key was used for a different request")
+                if isinstance(response, tuple):
+                    with self.lock:
+                        response = dumps({"deployment": self.deployment_record(
+                            response[0], **self.state.scan_answer(response))})
                 upto = journal.size
             else:
                 # Without `lock`, so reads are answered while a plan is worked out: only the
@@ -204,19 +209,19 @@ class Api:
                     if stale:
                         raise Refusal(409, "stale_time",
                                       f"day {body['day']} is before day {earliest}")
-                    record, status, answer = action(body, *request.ids)
+                    record, status, answer, *short = action(body, *request.ids)
                     response = dumps(answer)
                 except Refusal as refusal:
-                    record, status = {"k": "none"}, refusal.status
+                    record, status, short = {"k": "none"}, refusal.status, []
                     response = error_body(refusal)
-                record["idem"] = [caller, key, request.path_id, digest, status, response]
-                line = encode(record)
+                record["idem"] = [caller, key, request.path_id, digest, status,
+                                  short[0] if short else response]
                 with self.lock:
+                    if record["k"] != "none" and record["day"] > self.state.day:
+                        record["ended"] = self.state.ended()
+                    line = encode(record)
                     upto = journal.append(line)
-                    today = self.state.day
                     self.state.apply(record)
-                    if self.state.day > today:      # its totals, before anyone asks
-                        self.state.warm(today)
         journal.sync(upto)
         journal.pack()
         return status, response.encode("ascii")
@@ -352,10 +357,13 @@ class Api:
                       "packages": packages}
             # the deployment as it then is: a late scan may be older than what it runs
             last = self.state.deployments[deployment_id]["last_scan_day"]
-            then = ({} if last is not None and body["day"] < last else
-                    {"last_scan_day": body["day"],
-                     "packages": {(of, name): version for of, name, version in packages}})
-            return record, 200, {"deployment": self.deployment_record(deployment_id, **then)}
+            if last is not None and body["day"] < last:
+                return record, 200, {"deployment": self.deployment_record(deployment_id)}
+            answer = self.deployment_record(
+                deployment_id, last_scan_day=body["day"],
+                packages={(of, name): version for of, name, version in packages})
+            return (record, 200, {"deployment": answer},
+                    [answer["criticality"], answer["windows"]])
         return self.write(request, validate.scan_body, action, self.deployment_exists,
                           late=LATE)
 
