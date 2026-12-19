@@ -37,6 +37,16 @@
     </section>
 
     <div id="fleet" hidden>
+      <form id="when" class="when" autocomplete="off" novalidate>
+        <label for="asof">As of day</label>
+        <input id="asof" data-testid="dashboard-as-of" type="text" inputmode="numeric"
+               placeholder="now" aria-describedby="asof-hint">
+        <button type="submit" data-testid="dashboard-as-of-show">Show</button>
+        <button type="button" id="now" data-testid="dashboard-now" hidden>Back to now</button>
+        <span id="asof-hint" class="muted">Leave empty for the fleet as it is now.</span>
+      </form>
+      <p id="past" class="banner past" role="status" data-testid="dashboard-past" hidden></p>
+
       <dl class="summary">
         <div class="card"><dt>Day</dt><dd data-testid="summary-day"></dd></div>
         <div class="card"><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
@@ -63,7 +73,7 @@
         </div>
         <div class="row columns" aria-hidden="true">
           <span>Deployment · advisory</span><span>Package</span><span>Version</span>
-          <span>Fix by day</span><span>State</span>
+          <span>Via top-level package</span><span>Fix by day</span><span>State</span>
         </div>
         <div id="exposures" data-testid="exposures"></div>
         <p id="empty" class="empty" hidden></p>
