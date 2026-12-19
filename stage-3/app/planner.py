@@ -603,6 +603,9 @@ class _Planner:
                        for number, site in enumerate(self.sites)
                        for package in site.exposed if package not in site.upgrades)
         answers = {}               # (what a site runs and plans, package) -> the set found
+        alike = {}                 # what a site runs -> the sites that run exactly that
+        for number, site in enumerate(self.sites):
+            alike.setdefault(site.running, []).append(number)
         for quick in (True, False):
             added = True
             hopeless = set()       # the same keys, where there is nothing to add
@@ -627,8 +630,14 @@ class _Planner:
                         continue
                     answers[state] = found
                     added = True
+                    before = dict(site.upgrades)
                     if self.add(site, found, used):
                         hopeless.clear()
+                    # sites that run and plan the same take the same set while it fits
+                    for other in (self.sites[n] for n in alike[site.running]):
+                        if other.upgrades == before and package in other.exposed \
+                                and len(used | self.groups(other, found)) <= self.slots:
+                            self.add(other, found, used)
         self.sweep(pairs, used)
 
     def state_of(self, site, package):
@@ -646,12 +655,16 @@ class _Planner:
         """Rule 4 for single upgrades, however late it is. One more upgrade has only its own
         requirements and those on it to meet, so this costs a few comparisons a version."""
         bounds = {}                # site number -> the positions its packages are held to
+        hopeless = set()           # (what a site runs and plans, package): nothing to add
         added = True
         while added and len(used) <= self.slots:
             added = False
             for _, number, package in pairs:
                 site = self.sites[number]
                 if package in site.upgrades:
+                    continue
+                state = self.state_of(site, package)     # sites alike are tried once
+                if state in hopeless:
                     continue
                 held = bounds.get(number)
                 if held is None:
@@ -664,10 +677,13 @@ class _Planner:
                     if position < end and site.closes(package, position) \
                             and not (full and self.group(site, package, position) not in used) \
                             and site.meets(package, position):
-                        self.add(site, {package: position}, used)
+                        if self.add(site, {package: position}, used):
+                            hopeless.clear()
                         del bounds[number]
                         added = True
                         break
+                else:
+                    hopeless.add(state)
 
 
 def plan(day, slots, deployments, releases, advisories, exposures, freezes):
