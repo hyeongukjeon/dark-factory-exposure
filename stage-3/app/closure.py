@@ -7,6 +7,7 @@ site runs `package` at a position from `first` up to, but not including, `end`.
 After a set of upgrades `{package: position}` of a site is carried out together, every
 requirement of an upgraded package must hold, and so must every requirement on one.
 """
+import time
 
 
 class Site:
@@ -90,16 +91,21 @@ class Site:
         return None
 
 
-def solutions(site: Site, chosen: dict, base: dict, options, limit: int, nodes: int, fits=None):
+def solutions(site: Site, chosen: dict, base: dict, options, limit: int, nodes: int, fits=None,
+              until=None):
     """Up to `limit` sets that extend `chosen` so that `base` and the set may be carried out
     together. A broken requirement is mended by moving the required package into its range or
     the requiring one to a newer release, so every minimal solution is found; `options(package)`
     lists the positions to try, best first. At most `nodes` partial sets are looked at.
 
+    Past the clock time `until` it stops with what it has.
+
     `fits(set)` says whether a set is affordable. It must stay false for every extension of a
     set it refuses, so that refused sets are dropped at once and never count to `limit`."""
     found, seen, stack = [], set(), [dict(chosen)]
     while stack and nodes > 0 and len(found) < limit:
+        if until is not None and not nodes % 32 and time.monotonic() > until:
+            break
         partial = stack.pop()
         key = frozenset(partial.items())
         if key in seen:
