@@ -500,9 +500,9 @@ class Api:
             state: State = replay(data)
         except (validate.Invalid, BadDocument) as exc:
             raise invalid(str(exc)) from exc
-        # An earlier stage did not keep when it learnt things: no late scan and no `known`
-        # reaches before its last day. Stages 1 and 2 may also have compacted the past, so
-        # `as_of` goes back no further. Journalled, to survive restarts and exports.
+        # No late scan and no `known` reaches before the last day of an earlier stage's
+        # document, and `as_of` of a stage-1 or stage-2 one goes back no further either
+        # (spec, "Upgrades"). Journalled, to survive restarts and exports.
         floors = [] if form == FORMAT else ["late_floor"]
         if form == FIRST_FORMAT:
             floors.append("floor")
