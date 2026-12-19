@@ -5,17 +5,16 @@ in the path, the body, a repeated key, `stale_time`, then the state the request 
 """
 import hashlib
 import json
-import pathlib
 import re
 import threading
 from urllib.parse import parse_qs, unquote
 
-from . import validate, versions
+from . import validate, versions, web
 from .planner import plan
 from .state import State
 from .store import BadDocument, Store, encode, open_document, replay
 
-DASHBOARD = (pathlib.Path(__file__).parent / "web" / "dashboard.html").read_bytes()
+DASHBOARD = web.page()
 
 
 class Refusal(Exception):
