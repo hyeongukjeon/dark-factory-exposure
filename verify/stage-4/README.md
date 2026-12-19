@@ -13,6 +13,7 @@ They need Docker, and Python with `httpx`, `pytest` and `playwright` with Chromi
 | `test_reads4.py` | late scans, amendments, withdrawals, late flags, acceptances, `known`; random worlds |
 | `test_api4.py` | callers, check order, bodies, retries (also 50 at once), records, `stale_time` |
 | `test_state4.py` | stage-3, -2 and -1 imports and their floors, export/import, kill -9 |
+| `test_late4.py` | dense late-scan worlds, every (as_of, known) pair, list and summary, restart |
 | `test_plans4.py` | plan rules 3 and 4 with acceptances, withdrawals, amendments, failed upgrades |
 | `load4.py SHAPE [DAYS]` | limits at the full data volume (`steady`, `churn`) |
 | `test_dashboard4.py` | the dashboard in a browser, five widths |

@@ -107,3 +107,8 @@ def test_dense_late_world(seed):
         w.s = S4(URL_B)
         ok(w.s.req("POST", "/_test/import", raw=doc), 204)
         w.compare(w.pairs(150))
+    if seed % 7 == 0:                                      # and after a kill
+        from model4 import CONTAINER, kill_restart
+        if w.s.url.endswith(":18401"):
+            kill_restart(w.s, CONTAINER)
+            w.compare(w.pairs(150))
