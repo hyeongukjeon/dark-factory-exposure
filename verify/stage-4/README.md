@@ -16,3 +16,4 @@ They need Docker, and Python with `httpx`, `pytest` and `playwright` with Chromi
 | `test_plans4.py` | plan rules 3 and 4 with acceptances, withdrawals, amendments, failed upgrades |
 | `load4.py SHAPE [DAYS]` | limits at the full data volume (`steady`, `churn`) |
 | `test_dashboard4.py` | the dashboard in a browser, five widths |
+| `limits4.py` | after `load4.py`: import time, concurrent (as_of, known) summaries |
