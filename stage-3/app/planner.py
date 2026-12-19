@@ -60,9 +60,11 @@ _MOST_TARGETS = 32        # versions of one package weighed per pair; keeps plan
 _ROOTS = 4                # versions of one pair that moves are built around
 _WAYS = 3                 # moves built around one such version
 _NODES = 40               # partial sets looked at to build them
-_EXACT_NODES = 4000       # partial sets the exact search of rule 4 looks at for one pair
+_EXACT_NODES = 20000      # partial sets the exact search of rule 4 looks at for one version
+_ANSWERS = 4              # affordable sets it compares for one version
 _WHOLE_SUBSETS = 4        # sets of groups up to this size count the moves inside them
-_SECONDS = 0.55           # no new moves are looked for past this, well inside the 1 s limit
+_SECONDS = 0.45           # no new moves are looked for past this, well inside the 1 s limit
+_LAST_SECONDS = 0.8       # the search for rule 4 gives up here: a late plan is worse
 
 
 def _fix_by(opened_day, severity):
@@ -169,6 +171,7 @@ class _Package:
         self.pending = PARAMS["pending"]
         self.live = [i for i in range(count - 1, -1, -1) if not releases[ordered[i]]["yanked"]]
         self.requires = [()] * count      # filled in once every package is built
+        self.all_requirements = []        # every requirement any release of it has
         self._holding = {}
 
         changes = [0] * (count + 1)       # which advisories start or stop holding at a release
@@ -261,6 +264,7 @@ def _sites(day, deployments, releases, advisories, exposures, freezes):
                     linked.add(needed)
             info.requires[position] = tuple(found)
             linked.add(package)
+        info.all_requirements = list(dict.fromkeys(row for found in info.requires for row in found))
 
     weights = {}       # (advisory id, fix-by, days) -> expected weight
     sites = []
@@ -523,82 +527,81 @@ class _Planner:
     # ---- rule 4 -----------------------------------------------------------------------
 
     def closing(self, site, package, used):
-        """The best set of further upgrades of `site` that closes an exposure of `package`
-        and fits in the slots left, or None. Versions that no requirement, advisory of this
-        site or bought group tells apart are tried once."""
+        """A set of further upgrades of `site` that closes an exposure of `package` and fits
+        in the slots left, or None. Versions that no requirement, advisory of this site or
+        bought group tells apart are tried once."""
         def signature(name, position):
-            info = site.packages[name]
-            holds = tuple(first <= position < end for _, first, end in site.required_of(name))
-            holds += tuple(first <= position < end
-                           for other in site.current for row in site.packages[other].requires
-                           for needed, first, end in row if needed == name)
-            return (info.requires[position], holds, self.group(site, name, position) in used)
+            return (site.packages[name].requires[position],
+                    tuple(first <= position < end for first, end in site.bounds_on(name)),
+                    self.group(site, name, position) in used)
 
         cache = {}
+
+        def distinct(name, positions):
+            kinds = {}
+            for position in sorted(positions, key=lambda v: (-site.gain(name, v), -v)):
+                kinds.setdefault(signature(name, position), position)
+            return sorted(kinds.values(), key=lambda v: (self.group(site, name, v) not in used,
+                                                         -site.gain(name, v), -v))
 
         def options(name):
             found = cache.get(name)
             if found is None:
-                if name in site.upgrades:
-                    found = cache[name] = []
-                else:
-                    kinds = {}
-                    for position in sorted(site.newer(name), key=lambda v: (-site.gain(name, v), -v)):
-                        kinds.setdefault(signature(name, position), position)
-                    found = cache[name] = sorted(
-                        kinds.values(),
-                        key=lambda v: (self.group(site, name, v) not in used,
-                                       -site.gain(name, v), -v))
+                found = cache[name] = distinct(name, site.newer(name))
             return found
 
-        kinds = {}
-        for position in sorted(site.newer(package), key=lambda v: (-site.gain(package, v), -v)):
-            if site.closes(package, position):
-                kinds.setdefault(signature(package, position), position)
+        free = self.slots - len(used)
+
+        def fits(upgrades):
+            return sum(self.group(site, p, v) not in used for p, v in upgrades.items()) <= free
+
+        roots = distinct(package, [v for v in site.newer(package) if site.closes(package, v)])
         best = None
-        for position in sorted(kinds.values(), key=lambda v: (-site.gain(package, v), -v)):
-            limit = 8 if package in self.linked else 1
-            for found in solutions(site, {package: position}, site.upgrades, options, limit,
-                                   _EXACT_NODES):
-                extra = len(used | self.groups(site, found)) - len(used)
-                if len(used) + extra > self.slots:
-                    continue
+        for position in roots:
+            for found in solutions(site, {package: position}, site.upgrades, options,
+                                   _ANSWERS, _EXACT_NODES, fits):
+                extra = len(self.groups(site, found) - used)
                 rank = (-extra, sum(site.gain(p, v) for p, v in found.items()))
                 if best is None or rank > best[0]:
                     best = (rank, found)
+            if best is not None and (best[0][0] == 0 or time.monotonic() - self.started > _SECONDS):
+                break
         return best and best[1]
 
     def complete(self):
         """Add what rule 4 still asks for."""
         hopeless = set()           # (site number, package) with nothing to add
-        while True:
-            used = self.used()
+        used = self.used()
+        while len(used) < self.slots:
             added = False
             # the most pressing pairs take the free slots first
             pairs = sorted(
-                ((-sum(site.values[package][n]
-                       for n in site.packages[package].holding(mask)) * site.criticality,
-                  number, package)
-                 for number, site in enumerate(self.sites)
-                 for package, mask in site.exposed.items()
-                 if package not in site.upgrades and (number, package) not in hopeless))
+                (-sum(site.values[package][n]
+                      for n in site.packages[package].holding(mask)) * site.criticality,
+                 number, package)
+                for number, site in enumerate(self.sites)
+                for package, mask in site.exposed.items()
+                if package not in site.upgrades and (number, package) not in hopeless)
             for _, number, package in pairs:
                 site = self.sites[number]
                 if package in site.upgrades:
                     continue
-                if time.monotonic() - self.started > _SECONDS + 0.2:
+                if len(used) >= self.slots or time.monotonic() - self.started > _LAST_SECONDS:
                     return
                 found = self.closing(site, package, used)
                 if found is None:
                     hopeless.add((number, package))
                     continue
                 site.upgrades.update(found)
-                hopeless -= {(number, other) for other in site.current}
-                before = len(used)
-                used |= self.groups(site, found)
                 added = True
-                if len(used) != before:
-                    hopeless.clear()       # versions now bought cost others nothing
+                hopeless -= {(number, other) for other in site.current}
+                new = self.groups(site, found) - used
+                used |= new
+                # a version now bought costs the others that could use it nothing
+                for name, _, only in new:
+                    if not only:
+                        hopeless -= {(n, other) for n in self.runners[name]
+                                     for other in self.sites[n].current}
             if not added:
                 return
 

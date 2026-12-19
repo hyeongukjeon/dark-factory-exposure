@@ -22,6 +22,7 @@ class Site:
         self.upgrades = {}                # package -> position: what the plan does here
         self._gains = {}
         self._on = None                   # package -> [(holder, first, end)] as running now
+        self._bounds = None               # package -> the ranges any release here puts on it
 
     def gain(self, package, position) -> float:
         """The risk that moving `package` to `position` is expected to remove."""
@@ -62,6 +63,16 @@ class Site:
             self._on = on
         return self._on.get(package, ())
 
+    def bounds_on(self, package) -> list:
+        """Every range that some release of a package running here puts on `package`."""
+        if self._bounds is None:
+            found = {}
+            for holder in self.current:
+                for needed, first, end in self.packages[holder].all_requirements:
+                    found.setdefault(needed, set()).add((first, end))
+            self._bounds = {needed: sorted(ranges) for needed, ranges in found.items()}
+        return self._bounds.get(package, ())
+
     def broken(self, upgrades: dict):
         """A requirement on or of an upgraded package that would not hold, as
         `(holder, needed package, first, end)`, or None."""
@@ -79,11 +90,14 @@ class Site:
         return None
 
 
-def solutions(site: Site, chosen: dict, base: dict, options, limit: int, nodes: int):
+def solutions(site: Site, chosen: dict, base: dict, options, limit: int, nodes: int, fits=None):
     """Up to `limit` sets that extend `chosen` so that `base` and the set may be carried out
     together. A broken requirement is mended by moving the required package into its range or
     the requiring one to a newer release, so every minimal solution is found; `options(package)`
-    lists the positions to try, best first. At most `nodes` partial sets are looked at."""
+    lists the positions to try, best first. At most `nodes` partial sets are looked at.
+
+    `fits(set)` says whether a set is affordable. It must stay false for every extension of a
+    set it refuses, so that refused sets are dropped at once and never count to `limit`."""
     found, seen, stack = [], set(), [dict(chosen)]
     while stack and nodes > 0 and len(found) < limit:
         partial = stack.pop()
@@ -91,6 +105,8 @@ def solutions(site: Site, chosen: dict, base: dict, options, limit: int, nodes: 
         if key in seen:
             continue
         seen.add(key)
+        if fits is not None and not fits(partial):
+            continue
         nodes -= 1
         problem = site.broken({**base, **partial} if base else partial)
         if problem is None:
