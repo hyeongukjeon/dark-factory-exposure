@@ -1,4 +1,4 @@
-"""Formats of spec §3 and the shapes of the request bodies.
+"""Formats of spec §3, stage-2 ecosystems and the shapes of the request bodies.
 
 Every function either returns the accepted value or raises `Invalid`.
 """
@@ -6,13 +6,13 @@ import json
 import re
 import sys
 
+from . import versions
+
 # A day has no upper bound in the spec, but a body is held to the interpreter's usual number of
 # digits. Arithmetic on an accepted day (its fix-by) can be a digit longer and must still print.
 MAX_DIGITS = 4300
 sys.set_int_max_str_digits(MAX_DIGITS + 100)
 
-_NUMBER = r"(0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
@@ -81,14 +81,33 @@ def package(value):
     return matching(value, PACKAGE, "package")
 
 
-def version(value):
-    return matching(value, VERSION, "version")
+def ecosystem(value):
+    if value not in versions.ECOSYSTEMS:
+        raise Invalid("ecosystem is not one of " + ", ".join(versions.ECOSYSTEMS))
+    return value
 
 
-def version_key(value: str) -> tuple:
-    """A valid version as a tuple that compares as spec §3 says."""
-    major, minor, patch = value.split(".")
-    return int(major), int(minor), int(patch)
+def package_of(row: dict) -> tuple:
+    """The package an accepted body or journal record names: `(ecosystem, name)`.
+
+    Bodies are never completed with the default, so that a retry is compared as sent."""
+    return row.get("ecosystem", versions.DEFAULT), row["package"]
+
+
+def named_package(row: dict) -> tuple:
+    """The package `row` names, checked."""
+    if "ecosystem" in row:
+        ecosystem(row["ecosystem"])
+    package(row["package"])
+    return package_of(row)
+
+
+def version(value, of):
+    """What the version `value` of ecosystem `of` sorts by."""
+    try:
+        return versions.key(of, value)
+    except ValueError as exc:
+        raise Invalid(str(exc)) from exc
 
 
 def array(value, name, low=0, high=None):
@@ -137,24 +156,23 @@ def reset_body(body):
 
 
 def release_body(body):
-    obj(body, ("package", "version", "day"))
-    package(body["package"])
-    version(body["version"])
+    """A release, and also a yank: the two name a version of a package on a day."""
+    obj(body, ("package", "version", "day"), ("ecosystem",))
+    version(body["version"], named_package(body)[0])
     integer(body["day"], 0, name="day")
     return body
 
 
 def advisory_body(body):
-    obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+        ("ecosystem",))
     ident(body["advisory_id"], "advisory_id")
-    package(body["package"])
+    of = named_package(body)[0]
     for row in array(body["ranges"], "ranges", low=1, high=10):
         obj(row, ("introduced", "fixed"))
-        for end in ("introduced", "fixed"):
-            if row[end] is not None:
-                version(row[end])
-        if (row["introduced"] is not None and row["fixed"] is not None
-                and version_key(row["introduced"]) >= version_key(row["fixed"])):
+        low, high = (None if row[end] is None else version(row[end], of)
+                     for end in ("introduced", "fixed"))
+        if low is not None and high is not None and low >= high:
             raise Invalid("introduced is not older than fixed")
     integer(body["severity"], 0, 100, "severity")
     integer(body["likelihood"], 0, 1000, "likelihood")
@@ -173,11 +191,21 @@ def scan_body(body):
     integer(body["day"], 0, name="day")
     seen = set()
     for row in array(body["packages"], "packages"):
-        obj(row, ("package", "version"))
-        if package(row["package"]) in seen:
+        obj(row, ("package", "version"), ("ecosystem",))
+        named = named_package(row)
+        if named in seen:
             raise Invalid("a package is listed twice")
-        seen.add(row["package"])
-        version(row["version"])
+        seen.add(named)
+        version(row["version"], named[0])
+    return body
+
+
+def freeze_body(body):
+    obj(body, ("deployment_id", "from", "until", "day"))
+    ident(body["deployment_id"], "deployment_id")
+    day = integer(body["day"], 0, name="day")
+    first = integer(body["from"], day, name="from")
+    integer(body["until"], first, name="until")
     return body
 
 

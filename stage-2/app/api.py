@@ -10,7 +10,7 @@ import re
 import threading
 from urllib.parse import parse_qs, unquote
 
-from . import validate
+from . import validate, versions
 from .planner import plan
 from .state import State
 from .store import BadDocument, Store, encode, open_document, replay
@@ -74,6 +74,8 @@ class Api:
             (r"/exposures", {"GET": (("team", "ops"), self.exposures)}),
             (r"/summary", {"GET": (("ops",), self.summary)}),
             (r"/plans", {"POST": (("ops",), self.plan)}),
+            (r"/yanks", {"POST": (("feed",), self.yank)}),
+            (r"/freezes", {"POST": (("team", "ops"), self.freeze)}),
         )]
 
     def handle(self, method: str, target: str, headers, body: bytes):
@@ -118,7 +120,7 @@ class Api:
     # --- writes -----------------------------------------------------------------------
 
     def write(self, request, validator, action, path_check=None):
-        """The common course of the seven POSTs that carry an idempotency key.
+        """The common course of the POSTs that carry an idempotency key.
 
         `action(body, *ids)` returns (record, status, response) or raises a `Refusal` for
         what the state does not allow."""
@@ -134,7 +136,7 @@ class Api:
         except validate.Invalid as exc:
             problem = invalid(str(exc))
         with self.lock:
-            caller = self.caller(request)
+            caller = request.caller = self.caller(request)
             if path_check:
                 path_check(*request.ids)
             if problem:
@@ -166,27 +168,54 @@ class Api:
 
     def release(self, request):
         def action(body):
-            if body["version"] in self.state.releases.get(body["package"], ()):
+            of, name = validate.package_of(body)
+            if versions.key(of, body["version"]) in self.state.releases.get((of, name), ()):
                 raise Refusal(409, "already_released", "this version is already released")
-            return {"k": "release", **body}, 201, {"release": body}
+            release = {"ecosystem": of, "package": name, "version": body["version"],
+                       "day": body["day"]}
+            return {"k": "release", **release}, 201, {"release": release}
         return self.write(request, validate.release_body, action)
+
+    def yank(self, request):
+        def action(body):
+            of, name = validate.package_of(body)
+            release = self.state.releases.get((of, name), {}).get(
+                versions.key(of, body["version"]))
+            if release is None:
+                raise Refusal(409, "unknown_release", "this version has not been released")
+            if release["yanked"]:
+                raise Refusal(409, "already_yanked", "this release is already yanked")
+            # the answer names the release as it was released
+            yank = {"ecosystem": of, "package": name, "version": release["version"],
+                    "day": body["day"]}
+            return {"k": "yank", **yank}, 200, {"yank": yank}
+        return self.write(request, validate.release_body, action)
+
+    def freeze(self, request):
+        def action(body):
+            # the deployment is named in the body, so it is looked up with the state
+            self.visible(request.caller, body["deployment_id"])
+            freeze = {name: body[name] for name in ("deployment_id", "from", "until", "day")}
+            return {"k": "freeze", **freeze}, 201, {"freeze": freeze}
+        return self.write(request, validate.freeze_body, action)
 
     def advisory(self, request):
         def action(body):
             if body["advisory_id"] in self.state.advisories:
                 raise Refusal(409, "already_exists", "this advisory is already known")
-            answer = {name: body[name] for name in
-                      ("advisory_id", "package", "ranges", "severity", "likelihood")}
-            answer.update(published_day=body["day"], exploited_day=None)
+            of, name = validate.package_of(body)
+            answer = {"advisory_id": body["advisory_id"], "ecosystem": of, "package": name,
+                      **{field: body[field] for field in ("ranges", "severity", "likelihood")},
+                      "published_day": body["day"], "exploited_day": None}
             return {"k": "advisory", **body}, 201, {"advisory": answer}
         return self.write(request, validate.advisory_body, action)
 
     def advisory_record(self, advisory_id: str) -> dict:
         advisory = self.state.advisories[advisory_id]
-        return {"advisory_id": advisory_id,
-                **{name: advisory[name] for name in
-                   ("package", "ranges", "severity", "likelihood", "published_day",
-                    "exploited_day")}}
+        of, name = advisory["package"]
+        return {"advisory_id": advisory_id, "ecosystem": of, "package": name,
+                **{field: advisory[field] for field in
+                   ("ranges", "severity", "likelihood", "published_day", "exploited_day")}}
 
     def exploited(self, request):
         def action(body, advisory_id):
@@ -201,8 +230,8 @@ class Api:
         deployment = {**self.state.deployments[deployment_id], **changes}
         return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
                 "criticality": deployment["criticality"], "windows": deployment["windows"],
-                "packages": [{"package": p, "version": v}
-                             for p, v in deployment["packages"].items()],
+                "packages": [{"ecosystem": of, "package": name, "version": version}
+                             for (of, name), version in deployment["packages"].items()],
                 "last_scan_day": deployment["last_scan_day"]}
 
     def deployment_exists(self, deployment_id: str):
@@ -210,15 +239,17 @@ class Api:
 
     def scan(self, request):
         def action(body, deployment_id):
-            packages = sorted([row["package"], row["version"]] for row in body["packages"])
-            for package, version in packages:
-                if version not in self.state.releases.get(package, ()):
+            packages = sorted([*validate.package_of(row), row["version"]]
+                              for row in body["packages"])
+            for of, name, version in packages:
+                if versions.key(of, version) not in self.state.releases.get((of, name), ()):
                     raise Refusal(409, "unknown_release",
-                                  f"{package} {version} has not been released")
+                                  f"{of} {name} {version} has not been released")
             record = {"k": "scan", "deployment_id": deployment_id, "day": body["day"],
                       "packages": packages}
             answer = self.deployment_record(
-                deployment_id, packages=dict(packages), last_scan_day=body["day"])
+                deployment_id, last_scan_day=body["day"],
+                packages={(of, name): version for of, name, version in packages})
             return record, 200, {"deployment": answer}
         return self.write(request, validate.scan_body, action, self.deployment_exists)
 
@@ -250,7 +281,7 @@ class Api:
             if day in state.planned:
                 raise Refusal(409, "already_planned", "this day already has a plan")
             upgrades = plan(day, slots, state.deployments, state.releases, state.advisories,
-                            state.open)
+                            state.open, state.freezes)
             record = {"k": "plan", "day": day, "slots": slots, "upgrades": upgrades}
             return record, 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
         return self.write(request, validate.plan_body, action)
@@ -296,7 +327,10 @@ class Api:
                 after = after.split("/")
                 if len(after) != 2 or not all(validate.IDENT.fullmatch(part) for part in after):
                     raise invalid("after is <deployment_id>/<advisory_id>")
-            rows, more = self.state.exposures(deployment_ids, after, int(limit))
+            ecosystem = query.get("ecosystem", [None])[0]
+            if ecosystem is not None and ecosystem not in versions.ECOSYSTEMS:
+                raise invalid("ecosystem is one of " + ", ".join(versions.ECOSYSTEMS))
+            rows, more = self.state.exposures(deployment_ids, after, int(limit), ecosystem)
         return 200, dumps({"exposures": rows, "has_more": more}).encode("ascii")
 
     def summary(self, request):
