@@ -55,7 +55,8 @@ def _inside(key, ranges):
 def _exploit_chance(advisory, day):
     """The chance an advisory not flagged yet still will be, given its age."""
     chance = advisory["likelihood"] / 1000
-    left = chance * math.exp(-max(0, day - advisory["published_day"]) / _MEAN_EXPLOIT_DELAY)
+    age = min(max(0, day - advisory["published_day"]), 10_000)     # a day may be any integer
+    left = chance * math.exp(-age / _MEAN_EXPLOIT_DELAY)
     total = left + 1 - chance
     return left / total if total > 0 else 1.0
 
