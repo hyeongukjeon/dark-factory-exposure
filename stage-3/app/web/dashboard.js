@@ -50,7 +50,8 @@ function exposureRow(exposure) {
   const id = `exposure-${exposure.deployment_id}/${exposure.advisory_id}`;
   const state = exposure.exploited ? "exploited" : exposure.overdue ? "overdue" : "open";
   const row = cell("div", "row", id, "");
-  const via = cell("span", "via", id + "-via",
+  // its own prefix: an advisory may be named "…-via", and that is its row's test id
+  const via = cell("span", "via", `via-${exposure.deployment_id}/${exposure.advisory_id}`,
     exposure.via.length ? exposure.via.join(", ") : "no top-level package");
   via.dataset.none = String(exposure.via.length === 0);
   const badge = cell("span", "badge", id + "-state", state);
