@@ -53,7 +53,13 @@ def header_text(headers, name: str):
 class Api:
     def __init__(self, directory: str):
         self.store = Store(directory)
+        # `writing` is held through a change, one at a time; `lock` only while the state is
+        # read or a change is put into it. Taken in that order.
+        self.writing = threading.Lock()
         self.lock = threading.Lock()
+        # Plans line up here first, so that another change waits for the one plan being worked
+        # out and not for every plan in the queue.
+        self.planning = threading.Lock()
         self.state, self.journal = self.store.load()
         # (path pattern, {method: (who may call, handler)}); None needs no token
         self.routes = [(re.compile(pattern), methods) for pattern, methods in (
@@ -134,14 +140,16 @@ class Api:
                 json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         except validate.Invalid as exc:
             problem = invalid(str(exc))
-        with self.lock:
-            caller = request.caller = self.caller(request)
-            if path_check:
-                path_check(*request.ids)
-            if problem:
-                raise problem
-            journal = self.journal
-            seen = self.state.responses.get((caller, key))
+        with self.writing:
+            with self.lock:
+                caller = request.caller = self.caller(request)
+                if path_check:
+                    path_check(*request.ids)
+                if problem:
+                    raise problem
+                journal = self.journal
+                seen = self.state.responses.get((caller, key))
+                stale = seen is None and body["day"] < self.state.day
             if seen:
                 path, earlier, status, response = seen
                 if (path, earlier) != (request.path_id, digest):
@@ -149,8 +157,10 @@ class Api:
                                   "this key was used for a different request")
                 upto = journal.size
             else:
+                # Without `lock`, so reads are answered while a plan is worked out: only the
+                # holder of `writing` changes anything an action looks at.
                 try:
-                    if body["day"] < self.state.day:
+                    if stale:
                         raise Refusal(409, "stale_time",
                                       f"day {body['day']} is before day {self.state.day}")
                     record, status, answer = action(body, *request.ids)
@@ -159,8 +169,10 @@ class Api:
                     record, status = {"k": "none"}, refusal.status
                     response = error_body(refusal)
                 record["idem"] = [caller, key, request.path_id, digest, status, response]
-                upto = journal.append(encode(record))
-                self.state.apply(record)
+                line = encode(record)
+                with self.lock:
+                    upto = journal.append(line)
+                    self.state.apply(record)
         journal.sync(upto)
         journal.pack()
         return status, response.encode("ascii")
@@ -283,7 +295,8 @@ class Api:
                             state.open, state.freezes)
             record = {"k": "plan", "day": day, "slots": slots, "upgrades": upgrades}
             return record, 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
-        return self.write(request, validate.plan_body, action)
+        with self.planning:
+            return self.write(request, validate.plan_body, action)
 
     # --- reads ------------------------------------------------------------------------
 
@@ -368,7 +381,7 @@ class Api:
             raise invalid(str(exc)) from exc
         line = encode({"k": "reset", "body": body})
         state = replay(line)
-        with self.lock:
+        with self.writing, self.lock:
             self.journal = self.store.replace(line)
             self.state = state
         return 204, None
@@ -390,7 +403,7 @@ class Api:
             floor = {"k": "floor", "day": state.day}
             state.apply(floor)
             data += encode(floor)
-        with self.lock:
+        with self.writing, self.lock:
             self.journal = self.store.replace(data)
             self.state = state
         return 204, None
