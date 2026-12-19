@@ -3,6 +3,7 @@
 Every request is checked in the order of spec §4: the token, what the caller may do, the ids
 in the path, the body, a repeated key, `stale_time`, then the state the request needs.
 """
+import gc
 import hashlib
 import json
 import re
@@ -15,6 +16,8 @@ from .state import State
 from .store import BadDocument, Store, encode, open_document, replay
 
 DASHBOARD = web.page()
+# the longest a read waits for a plan being worked out, should one ever overrun
+READ_HOLD = 0.8
 
 
 class Refusal(Exception):
@@ -60,6 +63,10 @@ class Api:
         # Plans line up here first, so that another change waits for the one plan being worked
         # out and not for every plan in the queue.
         self.planning = threading.Lock()
+        # Unset while a plan is worked out. Threads share one interpreter lock, so readers that
+        # keep arriving would take most of the planner's time and make both late.
+        self.no_plan = threading.Event()
+        self.no_plan.set()
         self.state, self.journal = self.store.load()
         # (path pattern, {method: (who may call, handler)}); None needs no token
         self.routes = [(re.compile(pattern), methods) for pattern, methods in (
@@ -86,6 +93,9 @@ class Api:
     def handle(self, method: str, target: str, headers, body: bytes):
         """The status and body (bytes or None) that answer one request."""
         path, _, query = target.partition("?")
+        if method == "GET":
+            # until this one plan is done, not those queued behind it
+            self.no_plan.wait(READ_HOLD)
         try:
             for pattern, methods in self.routes:
                 match = pattern.fullmatch(path)
@@ -291,12 +301,20 @@ class Api:
             state, day, slots = self.state, body["day"], body["slots"]
             if day in state.planned:
                 raise Refusal(409, "already_planned", "this day already has a plan")
+            self.no_plan.clear()
+            gc.disable()            # a collection would add to the time, and there is no rush
             upgrades = plan(day, slots, state.deployments, state.releases, state.advisories,
                             state.open, state.freezes)
             record = {"k": "plan", "day": day, "slots": slots, "upgrades": upgrades}
             return record, 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
         with self.planning:
-            return self.write(request, validate.plan_body, action)
+            collecting = gc.isenabled()
+            try:
+                return self.write(request, validate.plan_body, action)
+            finally:                # after the plan is in the journal and the state
+                if collecting:
+                    gc.enable()
+                self.no_plan.set()
 
     # --- reads ------------------------------------------------------------------------
 
