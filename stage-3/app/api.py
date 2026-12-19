@@ -1,0 +1,376 @@
+"""The HTTP contract, independent of the HTTP server.
+
+Every request is checked in the order of spec §4: the token, what the caller may do, the ids
+in the path, the body, a repeated key, `stale_time`, then the state the request needs.
+"""
+import hashlib
+import json
+import re
+import threading
+from urllib.parse import parse_qs, unquote
+
+from . import validate, versions, web
+from .planner import plan
+from .state import State
+from .store import BadDocument, Store, encode, open_document, replay
+
+DASHBOARD = web.page()
+
+
+class Refusal(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+def not_found(message="no such thing"):
+    return Refusal(404, "not_found", message)
+
+
+def invalid(message):
+    return Refusal(422, "validation_failed", message)
+
+
+def dumps(value) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+def error_body(refusal: Refusal) -> str:
+    return dumps({"error": {"code": refusal.code, "message": refusal.message}})
+
+
+def header_text(headers, name: str):
+    value = headers.get(name)
+    if value is None:
+        return None
+    value = str(value).strip(" \t")
+    try:                              # headers arrive as latin-1; clients may send UTF-8
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
+class Api:
+    def __init__(self, directory: str):
+        self.store = Store(directory)
+        self.lock = threading.Lock()
+        self.state, self.journal = self.store.load()
+        # (path pattern, {method: (who may call, handler)}); None needs no token
+        self.routes = [(re.compile(pattern), methods) for pattern, methods in (
+            (r"/health", {"GET": (None, self.health)}),
+            (r"/dashboard", {"GET": (None, self.dashboard)}),
+            (r"/_test/reset", {"POST": (None, self.reset)}),
+            (r"/_test/export", {"GET": (None, self.export)}),
+            (r"/_test/import", {"POST": (None, self.import_)}),
+            (r"/tokens", {"POST": (("ops",), self.new_token)}),
+            (r"/releases", {"POST": (("feed",), self.release)}),
+            (r"/advisories", {"POST": (("feed",), self.advisory)}),
+            (r"/advisories/([^/]+)", {"GET": (("ops",), self.get_advisory)}),
+            (r"/advisories/([^/]+)/exploited", {"POST": (("feed",), self.exploited)}),
+            (r"/deployments/([^/]+)", {"GET": (("team", "ops"), self.get_deployment)}),
+            (r"/deployments/([^/]+)/scans", {"POST": (("scanner",), self.scan)}),
+            (r"/deployments/([^/]+)/changes", {"POST": (("ops",), self.change)}),
+            (r"/exposures", {"GET": (("team", "ops"), self.exposures)}),
+            (r"/summary", {"GET": (("ops",), self.summary)}),
+            (r"/plans", {"POST": (("ops",), self.plan)}),
+            (r"/yanks", {"POST": (("feed",), self.yank)}),
+            (r"/freezes", {"POST": (("team", "ops"), self.freeze)}),
+        )]
+
+    def handle(self, method: str, target: str, headers, body: bytes):
+        """The status and body (bytes or None) that answer one request."""
+        path, _, query = target.partition("?")
+        try:
+            for pattern, methods in self.routes:
+                match = pattern.fullmatch(path)
+                if match and method in methods:
+                    roles, handler = methods[method]
+                    ids = [unquote(part) for part in match.groups()]
+                    return handler(Request(path, ids, query, headers, body, roles))
+            raise not_found("no such endpoint")
+        except Refusal as refusal:
+            return refusal.status, error_body(refusal).encode("ascii")
+
+    # --- checks -----------------------------------------------------------------------
+
+    def caller(self, request) -> str:
+        """Who is calling, if they may make this call. Called with the lock held."""
+        value = header_text(request.headers, "Authorization") or ""
+        scheme, _, token = value.partition(" ")
+        caller = self.state.tokens.get(token.strip(" ")) if scheme.lower() == "bearer" else None
+        if caller is None:
+            raise Refusal(401, "unauthenticated", "a known bearer token is required")
+        if caller.partition(":")[0] not in request.roles:
+            raise Refusal(403, "forbidden", "this token may not make this call")
+        return caller
+
+    def visible(self, caller: str, deployment_id: str) -> dict:
+        deployment = self.state.deployments.get(deployment_id)
+        if deployment is None or (caller != "ops" and caller != "team:" + deployment["team_id"]):
+            raise not_found("no such deployment")
+        return deployment
+
+    def known_advisory(self, advisory_id: str) -> dict:
+        advisory = self.state.advisories.get(advisory_id)
+        if advisory is None:
+            raise not_found("no such advisory")
+        return advisory
+
+    # --- writes -----------------------------------------------------------------------
+
+    def write(self, request, validator, action, path_check=None):
+        """The common course of the POSTs that carry an idempotency key.
+
+        `action(body, *ids)` returns (record, status, response) or raises a `Refusal` for
+        what the state does not allow."""
+        body, problem, digest = None, None, None
+        key = header_text(request.headers, "Idempotency-Key")
+        try:
+            parsed = validate.parse(request.body)
+            body = validator(parsed)
+            if key is None or not 1 <= len(key) <= 200:
+                raise validate.Invalid("Idempotency-Key of 1 to 200 characters is required")
+            digest = hashlib.sha256(
+                json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        except validate.Invalid as exc:
+            problem = invalid(str(exc))
+        with self.lock:
+            caller = request.caller = self.caller(request)
+            if path_check:
+                path_check(*request.ids)
+            if problem:
+                raise problem
+            journal = self.journal
+            seen = self.state.responses.get((caller, key))
+            if seen:
+                path, earlier, status, response = seen
+                if (path, earlier) != (request.path_id, digest):
+                    raise Refusal(409, "idempotency_key_reuse",
+                                  "this key was used for a different request")
+                upto = journal.size
+            else:
+                try:
+                    if body["day"] < self.state.day:
+                        raise Refusal(409, "stale_time",
+                                      f"day {body['day']} is before day {self.state.day}")
+                    record, status, answer = action(body, *request.ids)
+                    response = dumps(answer)
+                except Refusal as refusal:
+                    record, status = {"k": "none"}, refusal.status
+                    response = error_body(refusal)
+                record["idem"] = [caller, key, request.path_id, digest, status, response]
+                upto = journal.append(encode(record))
+                self.state.apply(record)
+        journal.sync(upto)
+        journal.pack()
+        return status, response.encode("ascii")
+
+    def release(self, request):
+        def action(body):
+            of, name = validate.package_of(body)
+            if versions.key(of, body["version"]) in self.state.releases.get((of, name), ()):
+                raise Refusal(409, "already_released", "this version is already released")
+            release = {"ecosystem": of, "package": name, "version": body["version"],
+                       "day": body["day"]}
+            return {"k": "release", **release}, 201, {"release": release}
+        return self.write(request, validate.release_body, action)
+
+    def yank(self, request):
+        def action(body):
+            of, name = validate.package_of(body)
+            release = self.state.releases.get((of, name), {}).get(
+                versions.key(of, body["version"]))
+            if release is None:
+                raise Refusal(409, "unknown_release", "this version has not been released")
+            if release["yanked"]:
+                raise Refusal(409, "already_yanked", "this release is already yanked")
+            # the answer names the release as it was released
+            yank = {"ecosystem": of, "package": name, "version": release["version"],
+                    "day": body["day"]}
+            return {"k": "yank", **yank}, 200, {"yank": yank}
+        return self.write(request, validate.release_body, action)
+
+    def freeze(self, request):
+        def action(body):
+            # the deployment is named in the body, so it is looked up with the state
+            self.visible(request.caller, body["deployment_id"])
+            freeze = {name: body[name] for name in ("deployment_id", "from", "until", "day")}
+            return {"k": "freeze", **freeze}, 201, {"freeze": freeze}
+        return self.write(request, validate.freeze_body, action)
+
+    def advisory(self, request):
+        def action(body):
+            if body["advisory_id"] in self.state.advisories:
+                raise Refusal(409, "already_exists", "this advisory is already known")
+            of, name = validate.package_of(body)
+            answer = {"advisory_id": body["advisory_id"], "ecosystem": of, "package": name,
+                      **{field: body[field] for field in ("ranges", "severity", "likelihood")},
+                      "published_day": body["day"], "exploited_day": None}
+            return {"k": "advisory", **body}, 201, {"advisory": answer}
+        return self.write(request, validate.advisory_body, action)
+
+    def advisory_record(self, advisory_id: str) -> dict:
+        advisory = self.state.advisories[advisory_id]
+        of, name = advisory["package"]
+        return {"advisory_id": advisory_id, "ecosystem": of, "package": name,
+                **{field: advisory[field] for field in
+                   ("ranges", "severity", "likelihood", "published_day", "exploited_day")}}
+
+    def exploited(self, request):
+        def action(body, advisory_id):
+            if self.state.advisories[advisory_id]["exploited_day"] is not None:
+                raise Refusal(409, "already_exploited", "already flagged as exploited")
+            answer = {**self.advisory_record(advisory_id), "exploited_day": body["day"]}
+            return ({"k": "exploit", "advisory_id": advisory_id, **body}, 200,
+                    {"advisory": answer})
+        return self.write(request, validate.exploited_body, action, self.known_advisory)
+
+    def deployment_record(self, deployment_id: str, **changes) -> dict:
+        deployment = {**self.state.deployments[deployment_id], **changes}
+        return {"deployment_id": deployment_id, "team_id": deployment["team_id"],
+                "criticality": deployment["criticality"], "windows": deployment["windows"],
+                "packages": [{"ecosystem": of, "package": name, "version": version}
+                             for (of, name), version in deployment["packages"].items()],
+                "last_scan_day": deployment["last_scan_day"]}
+
+    def deployment_exists(self, deployment_id: str):
+        self.visible("ops", deployment_id)
+
+    def scan(self, request):
+        def action(body, deployment_id):
+            packages = sorted([*validate.package_of(row), row["version"]]
+                              for row in body["packages"])
+            for of, name, version in packages:
+                if versions.key(of, version) not in self.state.releases.get((of, name), ()):
+                    raise Refusal(409, "unknown_release",
+                                  f"{of} {name} {version} has not been released")
+            record = {"k": "scan", "deployment_id": deployment_id, "day": body["day"],
+                      "packages": packages}
+            answer = self.deployment_record(
+                deployment_id, last_scan_day=body["day"],
+                packages={(of, name): version for of, name, version in packages})
+            return record, 200, {"deployment": answer}
+        return self.write(request, validate.scan_body, action, self.deployment_exists)
+
+    def change(self, request):
+        def action(body, deployment_id):
+            values = {name: body[name] for name in ("criticality", "windows") if name in body}
+            answer = self.deployment_record(deployment_id, **values)
+            record = {"k": "change", "deployment_id": deployment_id, **body}
+            return record, 200, {"deployment": answer}
+        return self.write(request, validate.change_body, action, self.deployment_exists)
+
+    def new_token(self, request):
+        def action(body):
+            if "team_id" in body:
+                if body["team_id"] not in self.state.teams:
+                    raise not_found("no such team")
+                who, caller = {"team_id": body["team_id"]}, "team:" + body["team_id"]
+            else:
+                who, caller = {"role": body["role"]}, body["role"]
+            if body["token"] in self.state.used_tokens:
+                raise Refusal(409, "token_taken", "that token is or was in use")
+            record = {"k": "token", "caller": caller, "token": body["token"], "day": body["day"]}
+            return record, 200, {"token": {**who, "day": body["day"]}}
+        return self.write(request, validate.token_body, action)
+
+    def plan(self, request):
+        def action(body):
+            state, day, slots = self.state, body["day"], body["slots"]
+            if day in state.planned:
+                raise Refusal(409, "already_planned", "this day already has a plan")
+            upgrades = plan(day, slots, state.deployments, state.releases, state.advisories,
+                            state.open, state.freezes)
+            record = {"k": "plan", "day": day, "slots": slots, "upgrades": upgrades}
+            return record, 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+        return self.write(request, validate.plan_body, action)
+
+    # --- reads ------------------------------------------------------------------------
+
+    def health(self, request):
+        return 200, b'{"status":"ok"}'
+
+    def dashboard(self, request):
+        return 200, DASHBOARD, "text/html; charset=utf-8"
+
+    def get_advisory(self, request):
+        with self.lock:
+            self.caller(request)
+            self.known_advisory(request.ids[0])
+            answer = dumps({"advisory": self.advisory_record(request.ids[0])})
+        return 200, answer.encode("ascii")
+
+    def get_deployment(self, request):
+        with self.lock:
+            self.visible(self.caller(request), request.ids[0])
+            answer = dumps({"deployment": self.deployment_record(request.ids[0])})
+        return 200, answer.encode("ascii")
+
+    def exposures(self, request):
+        query = parse_qs(request.query, keep_blank_values=True)
+        with self.lock:
+            caller = self.caller(request)
+            wanted = query.get("deployment_id", [None])[0]
+            if wanted is not None:
+                self.visible(caller, wanted)
+                deployment_ids = [wanted]
+            elif caller == "ops":
+                deployment_ids = self.state.order
+            else:
+                deployment_ids = self.state.team_order[caller.partition(":")[2]]
+            limit = query.get("limit", ["100"])[0]
+            if not re.fullmatch(r"[0-9]{1,9}", limit) or not 1 <= int(limit) <= 500:
+                raise invalid("limit is from 1 to 500")
+            after = query.get("after", [None])[0]
+            if after is not None:
+                after = after.split("/")
+                if len(after) != 2 or not all(validate.IDENT.fullmatch(part) for part in after):
+                    raise invalid("after is <deployment_id>/<advisory_id>")
+            ecosystem = query.get("ecosystem", [None])[0]
+            if ecosystem is not None and ecosystem not in versions.ECOSYSTEMS:
+                raise invalid("ecosystem is one of " + ", ".join(versions.ECOSYSTEMS))
+            rows, more = self.state.exposures(deployment_ids, after, int(limit), ecosystem)
+        return 200, dumps({"exposures": rows, "has_more": more}).encode("ascii")
+
+    def summary(self, request):
+        with self.lock:
+            self.caller(request)
+            answer = self.state.summary()
+        return 200, dumps(answer).encode("ascii")
+
+    # --- test endpoints ---------------------------------------------------------------
+
+    def reset(self, request):
+        try:
+            body = validate.reset_body(validate.parse(request.body))
+        except validate.Invalid as exc:
+            raise invalid(str(exc)) from exc
+        line = encode({"k": "reset", "body": body})
+        state = replay(line)
+        with self.lock:
+            self.journal = self.store.replace(line)
+            self.state = state
+        return 204, None
+
+    def export(self, request):
+        with self.lock:
+            journal, size = self.journal, self.journal.size
+        return 200, journal.document(size)
+
+    def import_(self, request):
+        try:
+            data = open_document(validate.parse(request.body))
+            state: State = replay(data)
+        except (validate.Invalid, BadDocument) as exc:
+            raise invalid(str(exc)) from exc
+        with self.lock:
+            self.journal = self.store.replace(data)
+            self.state = state
+        return 204, None
+
+
+class Request:
+    def __init__(self, path, ids, query, headers, body, roles):
+        self.ids, self.query, self.headers, self.body, self.roles = ids, query, headers, body, roles
+        # the path with its ids decoded, so that two spellings of one path are one path
+        self.path_id = unquote(path)
