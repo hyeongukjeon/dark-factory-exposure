@@ -68,7 +68,7 @@ _QUICK_NODES = 80         # partial sets rule 4 looks at before it searches a pa
 # fleet too tangled to search in full still gets a plan in time.
 _START_SECONDS = 0.22     # building the first moves
 _SECONDS = 0.4            # building further moves and buying
-_LAST_SECONDS = 0.6       # the search for rule 4: a late plan is worse than a short one
+_LAST_SECONDS = 0.5       # the search for rule 4: a late plan is worse than a short one
 
 
 def _fix_by(opened_day, severity):
@@ -593,7 +593,8 @@ class _Planner:
 
     def complete(self):
         """Add what rule 4 still asks for: first by quick searches, which fill the slots of
-        a large fleet, then by searching every pair left in full."""
+        a large fleet, then by searching every pair left in full. Whatever time does not
+        allow for, a last sweep still adds every upgrade that closes an exposure by itself."""
         used = self.used()
         if len(used) >= self.slots:
             return
@@ -601,32 +602,72 @@ class _Planner:
         pairs = sorted((-self.urgency(number, package), number, package)
                        for number, site in enumerate(self.sites)
                        for package in site.exposed if package not in site.upgrades)
+        answers = {}               # (what a site runs and plans, package) -> the set found
         for quick in (True, False):
             added = True
-            hopeless = set()           # (what a site runs and plans, package): nothing to add
-            while added:
+            hopeless = set()       # the same keys, where there is nothing to add
+            while added and not self.late(_LAST_SECONDS):
                 added = False
                 for _, number, package in pairs:
-                    if len(used) >= self.slots or self.late(_LAST_SECONDS):
+                    if len(used) >= self.slots:
                         return
+                    if self.late(_LAST_SECONDS):
+                        break
                     site = self.sites[number]
                     if package in site.upgrades:
                         continue
-                    state = (tuple(site.current.items()), tuple(site.upgrades.items()),
-                             tuple(site.exposed.items()), package)
+                    state = self.state_of(site, package)
                     if state in hopeless:
                         continue
-                    found = self.closing(site, package, used, quick)
+                    found = answers.get(state)     # sites alike are searched for once
+                    if found is None or len(used | self.groups(site, found)) > self.slots:
+                        found = self.closing(site, package, used, quick)
                     if found is None:
                         hopeless.add(state)
                         continue
-                    site.upgrades.update(found)
+                    answers[state] = found
                     added = True
-                    new = self.groups(site, found) - used
-                    used |= new
-                    # a version now bought costs the others that could use it nothing
-                    if any(not only for _, _, only in new):
+                    if self.add(site, found, used):
                         hopeless.clear()
+        self.sweep(pairs, used)
+
+    def state_of(self, site, package):
+        return (site.running, frozenset(site.upgrades.items()), site.exposed[package], package)
+
+    def add(self, site, found, used) -> bool:
+        """Put `found` into the plan. Whether it bought a version that other sites could now
+        take at no cost."""
+        site.upgrades.update(found)
+        new = self.groups(site, found) - used
+        used |= new
+        return any(not only for _, _, only in new)
+
+    def sweep(self, pairs, used):
+        """Rule 4 for single upgrades, however late it is. One more upgrade has only its own
+        requirements and those on it to meet, so this costs a few comparisons a version."""
+        bounds = {}                # site number -> the positions its packages are held to
+        added = True
+        while added and len(used) <= self.slots:
+            added = False
+            for _, number, package in pairs:
+                site = self.sites[number]
+                if package in site.upgrades:
+                    continue
+                held = bounds.get(number)
+                if held is None:
+                    held = bounds[number] = site.held()
+                first, end = held.get(package, (0, math.inf))
+                full = len(used) >= self.slots
+                for position in site.newer(package):
+                    if position < first:
+                        break
+                    if position < end and site.closes(package, position) \
+                            and not (full and self.group(site, package, position) not in used) \
+                            and site.meets(package, position):
+                        self.add(site, {package: position}, used)
+                        del bounds[number]
+                        added = True
+                        break
 
 
 def plan(day, slots, deployments, releases, advisories, exposures, freezes):

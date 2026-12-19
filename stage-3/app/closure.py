@@ -17,6 +17,7 @@ class Site:
         self.id = deployment_id
         self.packages = packages          # package -> planner._Package
         self.current = current            # package -> position it runs
+        self.running = tuple(current.items())
         self.criticality = criticality
         self.exposed = {}                 # package -> mask of advisories it is exposed to
         self.values = {}                  # package -> expected weight of each advisory
@@ -73,6 +74,30 @@ class Site:
                     found.setdefault(needed, set()).add((first, end))
             self._bounds = {needed: sorted(ranges) for needed, ranges in found.items()}
         return self._bounds.get(package, ())
+
+    def held(self) -> dict:
+        """package -> (first, end): the positions one more upgrade of it must lie in for the
+        requirements on it to hold, given the upgrades already planned."""
+        found = {}
+        rows = [row for holder, position in self.upgrades.items()
+                for row in self.packages[holder].requires[position]]
+        rows += [(needed, first, end) for holder, position in self.current.items()
+                 if holder not in self.upgrades
+                 for needed, first, end in self.packages[holder].requires[position]]
+        for needed, first, end in rows:
+            low, high = found.get(needed, (first, end))
+            found[needed] = (max(low, first), min(high, end))
+        return found
+
+    def meets(self, package, position) -> bool:
+        """Whether what `package` requires at `position` holds beside the planned upgrades."""
+        for needed, first, end in self.packages[package].requires[position]:
+            there = self.upgrades.get(needed)
+            if there is None:
+                there = self.current.get(needed)
+            if there is None or not first <= there < end:
+                return False
+        return True
 
     def broken(self, upgrades: dict):
         """A requirement on or of an upgraded package that would not hold, as
