@@ -213,7 +213,10 @@ class Api:
                 line = encode(record)
                 with self.lock:
                     upto = journal.append(line)
+                    today = self.state.day
                     self.state.apply(record)
+                    if self.state.day > today:      # its totals, before anyone asks
+                        self.state.warm(today)
         journal.sync(upto)
         journal.pack()
         return status, response.encode("ascii")
