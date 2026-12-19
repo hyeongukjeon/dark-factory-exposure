@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from urllib.parse import parse_qs, unquote
 
 from . import validate, versions, web
@@ -20,6 +21,10 @@ from .store import (FIRST_FORMAT, FORMAT, BadDocument, Store, encode, open_docum
 DASHBOARD = web.page()
 # the longest a read waits for a plan being worked out, should one ever overrun
 READ_HOLD = 0.8
+# past days whose totals are taken in the background after a restart or an import
+WARMED_DAYS = 400
+# seconds without a request before that goes on
+QUIET = 0.05
 
 
 class Refusal(Exception):
@@ -69,7 +74,9 @@ class Api:
         # keep arriving would take most of the planner's time and make both late.
         self.no_plan = threading.Event()
         self.no_plan.set()
+        self.asked = 0.0            # when the last request came in
         self.state, self.journal = self.store.load()
+        self.warm(self.state)
         # (path pattern, {method: (who may call, handler)}); None needs no token
         self.routes = [(re.compile(pattern), methods) for pattern, methods in (
             (r"/health", {"GET": (None, self.health)}),
@@ -98,6 +105,7 @@ class Api:
     def handle(self, method: str, target: str, headers, body: bytes):
         """The status and body (bytes or None) that answer one request."""
         path, _, query = target.partition("?")
+        self.asked = time.monotonic()
         if method == "GET":
             # until this one plan is done, not those queued behind it
             self.no_plan.wait(READ_HOLD)
@@ -513,7 +521,23 @@ class Api:
         with self.writing, self.lock:
             self.journal = self.store.replace(data)
             self.state = state
+        self.warm(state)
         return 204, None
+
+    def warm(self, state: State):
+        """After a restart or an import, take the totals of the past days while no requests
+        arrive, so that many first reads of them at once do not queue behind one another."""
+        def run():
+            day = 0
+            while day < min(state.day, WARMED_DAYS) and self.state is state:
+                if time.monotonic() - self.asked < QUIET:
+                    time.sleep(QUIET)
+                    continue
+                with self.lock:
+                    state.warm(day)
+                day += 1
+                time.sleep(0.001)
+        threading.Thread(target=run, daemon=True).start()
 
 
 class Request:

@@ -7,13 +7,14 @@ covers at a moment what its last revision (publication, amendment, withdrawal) u
 an exposure holds from the moment both say so until the moment one stops.
 
 Only scans can arrive late, at most `LATE` days behind the highest accepted day. So exposures are
-kept as the intervals of days that are true *now*, and a late scan rewinds its deployment to the
-end of the day before and runs it forward again (`rebuild`).
+kept as the intervals of days that are true *now*. A late scan changes only what runs from its
+moment to the deployment's next scan, so the intervals are mended there (`late_scan`). Where an
+advisory was itself revised in that stretch, its exposure is instead rewound to the end of the
+day before and run forward again (`_rebuild`).
 
 What was *known* at the end of day k differs from now only by the late scans accepted after day
-k (and by exploit flags made after it, which touch no interval). Those scans are all dated after
-k - LATE, so `view` takes the true exposures at the end of day k - LATE and runs the deployment
-forward from there, leaving the later knowledge out.
+k (and by exploit flags made after it, which touch no interval). So `late_scan` notes what each
+late scan changed on the days up to then, and `view` takes those changes back.
 """
 from bisect import bisect_left, bisect_right
 from operator import itemgetter
@@ -47,8 +48,9 @@ class History:
         self.covering_then: dict = {}  # (package, revisions until then, version) -> the same
         # deployment id -> ([moment], [(known on day, packages, versions)]), one per scan
         self.scans: dict = {}
-        # deployment id -> ([known on day], [dated]) of the late scans, in the order accepted
-        self.late: dict = {}
+        # What late scans changed, in the order they were accepted: per deployment,
+        # ([known on day], [(first day, end day, advisory id, opened then or None)])
+        self.undo: dict = {}
         # the exposures open now: deployment id -> {advisory id: opened day}
         self.held: dict = {}
         # deployment id -> {advisory id: [opened, closed, ...]} of the exposures that closed
@@ -108,34 +110,154 @@ class History:
 
     # --- running a deployment through time --------------------------------------------
 
-    def run(self, deployment_id: str, held: dict, packages: dict, first: int, last, known,
-            closed):
-        """Take `held` and `packages`, true at the end of day `first - 1`, to the end of day
-        `last` (None: to now), with the scans known on day `known` (None: all of them).
-        `held` is changed in place; exposures that close are noted in `closed` if given.
-        Returns what the deployment then runs."""
-        moments, rows = self.scans.get(deployment_id, ((), ()))
-        start = bisect_left(moments, (first,))
-        stop = len(moments) if last is None else bisect_right(moments, (last, END))
-        steps = []                          # (moment, scan row or None, advisory id)
-        names = set(packages)
-        for index in range(start, stop):
-            row = rows[index]
-            if known is None or row[0] <= known:
-                steps.append((moments[index], row, None))
-                names.update(row[1])
+    def late_scan(self, deployment_id: str, position: int, previous: dict, now: int) -> list:
+        """Take into the exposures the scan at `position` of the timeline, dated before `now`,
+        the highest accepted day; `previous` is what the scan before it reported. Returns and
+        notes what that changed on the days before `now`: a list of
+        (first day, end day, advisory id, opened before or None, opened since or None)."""
+        moments, rows = self.scans[deployment_id]
+        moment, day = moments[position], moments[position][0]
+        new = dict(zip(*rows[position][1:]))
+        until, following, then = END, {}, None
+        crowded = False             # more than one later scan on the day of the next one
+        if position + 1 < len(moments):
+            then = moments[position + 1]
+            until, following = then[0], dict(zip(*rows[position + 1][1:]))
+            crowded = position + 2 < len(moments) and moments[position + 2][0] == until
+        changes: list = []
+        again: set = set()          # the advisories to run through all of it again
+        for package in {package for package, _ in previous.items() ^ new.items()}:
+            before, after = previous.get(package), new.get(package)
+            gone = NONE if before is None else self.covers_at(package, before, moment)
+            come = NONE if after is None else self.covers_at(package, after, moment)
+            events = self.events.get(package)
+            if events is None:
+                continue
+            revised = events[1][bisect_left(events[0], moment):
+                                bisect_right(events[0], (until, END))]
+            again.update(revised)
+            differ = gone ^ come
+            if crowded:
+                again.update(differ)
+                continue
+            later = following.get(package)
+            stays = NONE if later is None else self.covers_at(package, later, then)
+            for advisory_id in differ:
+                if advisory_id not in again:
+                    self._mend(deployment_id, advisory_id, advisory_id in come,
+                               advisory_id in stays, day, until, now, changes)
+        if again:
+            changes += self._rebuild(deployment_id, day, again, now)
+        if changes:
+            known_on, noted = self.undo.setdefault(deployment_id, ([], []))
+            for row in changes:
+                known_on.append(now)
+                noted.append(row[:4])
+        return changes
+
+    def _mend(self, deployment_id: str, advisory_id: str, holds: bool, stays: bool, first: int,
+              until, now: int, changes: list):
+        """From a moment of day `first` to the next scan, on day `until`, the deployment now
+        does (`holds`) or does not hold the advisory, which before was the other way round;
+        `stays`: it holds it from that next scan on. The advisory is not revised in between."""
+        held = self.held[deployment_id]
+        marks = self.closed.setdefault(deployment_id, {})
+        ends = marks.get(advisory_id, [])
+        sought = until if holds else first
+        # the last interval opened by day `sought`: the open one, or ends[at:at + 2]
+        opened, at = held.get(advisory_id), None
+        if opened is not None and opened <= sought:
+            closed = END
+        else:
+            position = bisect_right(ends, sought)
+            at = position - 1 if position & 1 else position - 2
+            opened, closed = (ends[at], ends[at + 1]) if at >= 0 else (None, None)
+
+        def note(low, high, before, since):
+            high = min(high, now)
+            if low < high and before != since:
+                changes.append((low, high, advisory_id, before, since))
+
+        if holds:
+            note(first, until, None, first)
+            if stays and opened == until:       # the next exposure now starts earlier
+                note(until, closed, until, first)
+                if at is None:
+                    held[advisory_id] = first
+                else:
+                    ends[at] = first
+            elif until is END:
+                held[advisory_id] = first
+            elif first < until:
+                where = bisect_right(ends, first)
+                ends[where:where] = first, until
+        elif opened is not None and closed >= until:
+            note(first, until, opened, None)
+            rest = []                           # what is left of the interval
+            if opened < first:
+                rest += opened, first
+            if stays:
+                note(until, closed, opened, until)
+                if closed is END:
+                    held[advisory_id] = until
+                elif until < closed:
+                    rest += until, closed
+            if at is None:
+                if not (stays and closed is END):
+                    del held[advisory_id]
+                where = bisect_right(ends, opened)
+                ends[where:where] = rest
+            else:
+                ends[at:at + 2] = rest
+        if ends:
+            marks[advisory_id] = ends
+        else:
+            marks.pop(advisory_id, None)
+
+    def _rebuild(self, deployment_id: str, first: int, advisories: set, now: int) -> list:
+        """Work out again, from day `first` on, the deployment's exposures to `advisories`, and
+        return what that changed on the days before `now`, as `late_scan` does."""
+        before = first - 1
+        held = self.held[deployment_id]
+        marks = self.closed.setdefault(deployment_id, {})
+        earlier = _since(held, marks, advisories, before)
+        for advisory_id in advisories:          # rewind to the end of `before`
+            if held.get(advisory_id, first) > before:
+                held.pop(advisory_id, None)
+            found = marks.get(advisory_id)
+            if found is None:
+                continue
+            position = bisect_right(found, before)
+            if position < len(found):
+                del found[position:]
+                if position & 1:                # it was open then
+                    held[advisory_id] = found.pop()
+                if not found:
+                    del marks[advisory_id]
+        self._run(deployment_id, first, advisories, held, marks)
+        return _changes(earlier, _since(held, marks, advisories, before), first, now)
+
+    def _run(self, deployment_id: str, first: int, only: set, held: dict, closed: dict):
+        """Run the exposures to the advisories `only` from the end of day `first - 1` to now."""
+        names = {self.advisories[advisory_id]["package"] for advisory_id in only}
+        ran = self.ran_at(deployment_id, first - 1)[0]
+        packages = {package: ran[package] for package in names if package in ran}
+        moments, rows = self.scans[deployment_id]
+        # (moment, the scan's packages and versions or None, the advisory revised or None)
+        steps = [(moments[index], rows[index], None)
+                 for index in range(bisect_left(moments, (first,)), len(moments))]
         for package in names:
             events = self.events.get(package)
             if events is None:
                 continue
             days, ids = events
-            upto = len(days) if last is None else bisect_right(days, (last, END))
-            for index in range(bisect_left(days, (first,)), upto):
-                steps.append((days[index], None, ids[index]))
-        steps.sort(key=itemgetter(0))       # moments are unique
+            for index in range(bisect_left(days, (first,)), len(days)):
+                if ids[index] in only:
+                    steps.append((days[index], None, ids[index]))
+        steps.sort(key=itemgetter(0))           # moments are unique
         for moment, row, advisory_id in steps:
             day = moment[0]
-            if row is None:                 # a revision of an advisory
+            if row is None:
                 version = packages.get(self.advisories[advisory_id]["package"])
                 holds = version is not None and self.covered_at(advisory_id, version, moment)
                 if holds and advisory_id not in held:
@@ -143,44 +265,20 @@ class History:
                 elif not holds and advisory_id in held:
                     close(held, closed, advisory_id, day)
                 continue
-            new = dict(zip(row[1], row[2]))
-            for package, version in new.items():
-                before = packages.get(package)
+            new = {package: version for package, version in zip(row[1], row[2])
+                   if package in names}
+            for package in names:
+                before, version = packages.get(package), new.get(package)
                 if before == version:
                     continue
                 gone = NONE if before is None else self.covers_at(package, before, moment)
-                come = self.covers_at(package, version, moment)
-                if gone != come:            # one that stays open keeps its opening day
-                    for found in gone - come:
+                come = NONE if version is None else self.covers_at(package, version, moment)
+                if gone != come:                # one that stays open keeps its opening day
+                    for found in (gone - come) & only:
                         close(held, closed, found, day)
-                    for found in come - gone:
+                    for found in (come - gone) & only:
                         held[found] = day
-            for package, version in packages.items():
-                if package not in new:
-                    for found in self.covers_at(package, version, moment):
-                        close(held, closed, found, day)
             packages = new
-        return packages
-
-    def rebuild(self, deployment_id: str, first: int):
-        """Work out the deployment's exposures again from day `first` on."""
-        before = first - 1
-        held = self.held[deployment_id]
-        marks = self.closed.setdefault(deployment_id, {})
-        reopened = {}
-        for advisory_id, found in list(marks.items()):
-            position = bisect_right(found, before)
-            if position < len(found):
-                del found[position:]
-                if position & 1:            # it was open at the end of `before`
-                    reopened[advisory_id] = found.pop()
-                if not found:
-                    del marks[advisory_id]
-        for advisory_id in [a for a, opened in held.items() if opened > before]:
-            del held[advisory_id]
-        held.update(reopened)
-        self.run(deployment_id, held, self.ran_at(deployment_id, before)[0], first, None, None,
-                 marks)
 
     # --- the past ---------------------------------------------------------------------
 
@@ -204,28 +302,58 @@ class History:
                 return dict(zip(names, ran)), moments[index][0]
         return {}, None
 
-    def learnt_after(self, deployment_id: str, day: int, known: int) -> bool:
-        """Whether a scan dated up to `day` was accepted only after day `known`."""
-        found = self.late.get(deployment_id)
-        if found is None:
-            return False
-        known_on, dated = found
-        for index in range(bisect_right(known_on, known), len(known_on)):
-            if dated[index] <= day:
-                return True
-            if known_on[index] > day + LATE:    # this one and all after are dated later
-                break
-        return False
+    def view(self, deployment_id: str, day: int, known: int) -> dict:
+        """advisory id -> opened day, of the exposures open at the end of `day` as known at the
+        end of day `known`."""
+        held = self.held_at(deployment_id, day)
+        found = self.undo.get(deployment_id)
+        if found is not None:
+            known_on, rows = found
+            # later than `day + LATE` nothing dated up to `day` can have been accepted
+            start = bisect_right(known_on, known)
+            for index in range(bisect_right(known_on, day + LATE) - 1, start - 1, -1):
+                first, end, advisory_id, opened = rows[index]
+                if first <= day < end:
+                    if opened is None:
+                        held.pop(advisory_id, None)
+                    else:
+                        held[advisory_id] = opened
+        return held
 
-    def view(self, deployment_id: str, day: int, known: int):
-        """The exposures and packages at the end of `day` as known at the end of day `known`."""
-        if not self.learnt_after(deployment_id, day, known):
-            return self.held_at(deployment_id, day), self.ran_at(deployment_id, day, known)[0]
-        base = known - LATE                     # everything dated up to here was known
-        held = self.held_at(deployment_id, base)
-        packages = self.run(deployment_id, held, self.ran_at(deployment_id, base)[0],
-                            base + 1, day, known, None)
-        return held, packages
+
+def _since(held: dict, marks: dict, advisories: list, day: int) -> dict:
+    """advisory id -> [(opened, closed)] of the exposures to `advisories` that hold at the end
+    of any day after `day`."""
+    found = {}
+    for advisory_id in advisories:
+        spans = []
+        ends = marks.get(advisory_id)
+        if ends and ends[-1] > day + 1:
+            position = bisect_right(ends, day + 1) & ~1
+            spans = [(ends[n], ends[n + 1]) for n in range(position, len(ends), 2)]
+        opened = held.get(advisory_id)
+        if opened is not None:
+            spans.append((opened, END))
+        if spans:
+            found[advisory_id] = spans
+    return found
+
+
+def _changes(earlier: dict, later: dict, first: int, end: int) -> list:
+    """Where, on the days from `first` to before `end`, the two sets of intervals differ."""
+    changes = []
+    for advisory_id in earlier.keys() | later.keys():
+        old, new = earlier.get(advisory_id, ()), later.get(advisory_id, ())
+        if old == new:
+            continue
+        days = sorted({first, end}.union(day for span in (*old, *new) for day in span
+                                         if first < day < end))
+        for low, high in zip(days, days[1:]):
+            before, since = (next((opened for opened, closed in spans if opened <= low < closed),
+                                  None) for spans in (old, new))
+            if before != since:
+                changes.append((low, high, advisory_id, before, since))
+    return changes
 
 
 def close(held: dict, closed, advisory_id: str, day: int):

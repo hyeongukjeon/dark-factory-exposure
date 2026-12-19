@@ -7,24 +7,25 @@ record the service wrote: every check happens before the record is written.
 A replay may apply millions of openings and closings (spec §2 bounds how long an import may
 take), so applying a record only keeps the exposures (see `history`) up to date. What is derived
 from them, the sorted lists, the top-level packages and the summary's totals, is brought up to
-date when it is read. A late scan leaves its deployment to be rebuilt by `settle`: at once while
-serving, and only once, at the end, during a replay.
+date when it is read.
 
 Reading the past (`as_of`, `known`) shows the fleet as it stood at the end of a day. Changes,
 advisories' revisions and acceptances never carry a day below the highest accepted one, so each
 is found by its own day; scans and exploit flags can also say something about earlier days, and
 keep the day on which that became known.
+
+A summary of the past must be quick for any pair of days, so the totals of each past day are kept
+as they were when it ended, per advisory and without the exploit flags (`Totals`). What late scans
+accepted later changed of them is added up (`_overlay`) as far as `known` reaches.
 """
 import heapq
 from bisect import bisect_left, bisect_right
 from sys import intern
 
 from . import versions
-from .history import History, NONE, close
+from .history import History, LATE, NONE, close
 from .validate import package_of
 
-# summaries of past days as known on a day before the highest: these can never change
-CACHED_SUMMARIES = 20000
 NEVER = float("inf")        # the fix-by day of an accepted exposure, as the totals see it
 
 
@@ -37,6 +38,17 @@ def fix_after(severity: int) -> int:
     if severity >= 40:
         return 90
     return 180
+
+
+class Totals:
+    """The open exposures at the end of one day, counted as if none were exploited."""
+
+    __slots__ = ("count", "overdue", "risk", "open_of", "risk_of")
+
+    def __init__(self):
+        self.count = self.overdue = self.risk = 0
+        self.open_of: dict = {}     # advisory id -> open exposures to it
+        self.risk_of: dict = {}     # advisory id -> their weight
 
 
 class State(History):
@@ -62,12 +74,14 @@ class State(History):
         self.settings: dict = {}       # ([days], [(criticality, windows) at the end of it])
         self.plans: dict = {}          # day -> the plan's upgrades
         self.responses: dict = {}      # (caller, key) -> (path, body hash, status, response)
-        self.bulk = False              # replaying: rebuild only once, at the end
-        self.dirty: dict = {}          # deployment id -> the first day its exposures are wrong
         # derived
         self.tops: dict = {}           # deployment id -> {package: its top-level packages}
-        self.past_summaries: dict = {} # (day, known) -> summary, for known < the highest day
-        self.recent_summaries: dict = {}    # day -> summary as known now
+        self.totals: dict = {}         # a day before the highest -> its Totals, as it ended
+        # what late scans changed: the day on which they were known -> [(first day, end day,
+        # deployment id, advisory id, opened before or None, opened since or None)]
+        self.corrections: dict = {}
+        self.overlays: dict = {}       # that day -> {day: what they added to its Totals}
+        self.flagged: list = []        # the advisories that are flagged as exploited
         self.sorted: dict = {}         # deployment id -> {ecosystem or None: [advisory id]}
         self.stale: set = set()        # deployment ids the totals below are behind on
         self.counted: dict = {}        # deployment id -> its part of the totals
@@ -129,7 +143,7 @@ class State(History):
         for index in range(start, len(deployment_ids)):
             deployment_id = deployment_ids[index]
             if past:
-                held, packages = self.view(deployment_id, day, known)
+                held = self.view(deployment_id, day, known)
                 advisories = self._of_ecosystem(sorted(held), ecosystem)
             else:
                 held = self.held[deployment_id]
@@ -141,6 +155,7 @@ class State(History):
             if len(rows) == limit:
                 return rows, True
             if past:
+                packages = self.ran_at(deployment_id, day, known)[0]
                 via = self.via(packages)
             else:
                 packages = self.deployments[deployment_id]["packages"]
@@ -227,49 +242,124 @@ class State(History):
         return {"criticality": criticality, "windows": windows, "packages": packages,
                 "last_scan_day": last_scan_day}
 
+    # A past summary is the day's totals, less what late scans accepted after `known` changed,
+    # with the exploit flags known by then added.
+
+    def _contribution(self, deployment_id: str, advisory_id: str, opened: int, day: int):
+        """(1 if overdue, weight if not exploited) of one exposure at the end of `day`."""
+        if (deployment_id in self.accepts
+                and self.accepted_until(deployment_id, advisory_id, day) is not None):
+            return 0, 0
+        severity = self.severity_at(advisory_id, day)
+        weight = self.settings_at(deployment_id, day)[0] * severity
+        return (1, 5 * weight) if day > opened + fix_after(severity) else (0, weight)
+
+    def _totals(self, day: int, exposures) -> Totals:
+        """The totals of `day`, whose exposures are `exposures(deployment id)`."""
+        facts: dict = {}            # advisory id -> (days to fix-by, severity)
+        totals = Totals()
+        open_of, risk_of = totals.open_of, totals.risk_of
+        count = overdue = risk = 0
+        for deployment_id in self.order:
+            found = exposures(deployment_id)
+            if not found:
+                continue
+            criticality = self.settings_at(deployment_id, day)[0]
+            accepts = self.accepts.get(deployment_id)
+            for advisory_id, opened in found.items():
+                fact = facts.get(advisory_id)
+                if fact is None:
+                    severity = self.severity_at(advisory_id, day)
+                    fact = facts[advisory_id] = fix_after(severity), severity
+                    open_of[advisory_id] = risk_of[advisory_id] = 0
+                count += 1
+                open_of[advisory_id] += 1
+                if accepts and advisory_id in accepts and self.accepted_until(
+                        deployment_id, advisory_id, day) is not None:
+                    continue
+                span, severity = fact
+                weight = criticality * severity
+                if day > opened + span:
+                    overdue += 1
+                    weight *= 5
+                risk += weight
+                risk_of[advisory_id] += weight
+        totals.count, totals.overdue, totals.risk = count, overdue, risk
+        return totals
+
+    def _overlay(self, day: int, known_on: int) -> tuple:
+        """What the late scans known on day `known_on` added to the totals of `day`:
+        (count, overdue, weight, {advisory id: [count, weight]})."""
+        cache = self.overlays.setdefault(known_on, {})
+        found = cache.get(day)
+        if found is None:
+            count = overdue = risk = 0
+            of: dict = {}
+            for first, end, deployment_id, advisory_id, old, new in self.corrections.get(
+                    known_on, ()):
+                if not first <= day < end:
+                    continue
+                more = late = weight = 0
+                if old is not None:
+                    was_late, part = self._contribution(deployment_id, advisory_id, old, day)
+                    more, late, weight = -1, -was_late, -part
+                if new is not None:
+                    is_late, part = self._contribution(deployment_id, advisory_id, new, day)
+                    more, late, weight = more + 1, late + is_late, weight + part
+                count += more
+                overdue += late
+                risk += weight
+                entry = of.get(advisory_id)
+                if entry is None:
+                    entry = of[advisory_id] = [0, 0]
+                entry[0] += more
+                entry[1] += weight
+            found = cache[day] = count, overdue, risk, of
+        return found
+
+    def _later(self, day: int, known: int) -> list:
+        """The overlays of `day` from the late scans accepted after it, up to day `known`."""
+        return [self._overlay(day, known_on)
+                for known_on in range(day + 1, min(known, day + LATE) + 1)
+                if known_on in self.corrections]
+
+    def _ended(self, day: int) -> Totals:
+        """The totals of `day` as it ended: those of the exposures as they were known then."""
+        return self._totals(day, lambda deployment_id: self.view(deployment_id, day, day))
+
+    def warm(self, day: int):
+        """Take the totals of a past day ahead of the first read of it."""
+        if day < self.day and day not in self.totals:
+            self.totals[day] = self._ended(day)
+
     def summary_at(self, day: int, known=None) -> dict:
         """The summary of a day before the highest accepted one, as known at the end of day
         `known` (now, without one)."""
-        if known is None or known == self.day:
-            cache, key, known = self.recent_summaries, day, self.day
-        else:
-            cache, key = self.past_summaries, (day, known)
-        found = cache.get(key)
-        if found is None:
-            if len(cache) >= CACHED_SUMMARIES:
-                cache.clear()
-            found = cache[key] = self._summary_of(day, known)
-        return found
-
-    def _summary_of(self, day: int, known: int) -> dict:
-        facts = {}                  # advisory id -> (days to fix-by, weight, exploited by then)
-        for advisory_id, advisory in self.advisories.items():
-            if advisory["published_day"] > day:
+        if known is None:
+            known = self.day
+        totals = self.totals.get(day)
+        if totals is None:
+            totals = self.totals[day] = self._ended(day)
+        count, overdue, risk = totals.count, totals.overdue, totals.risk
+        later = self._later(day, known)
+        for more, late, weight, _ in later:
+            count += more
+            overdue += late
+            risk += weight
+        exploited_open = 0
+        for advisory_id in self.flagged:
+            advisory = self.advisories[advisory_id]
+            if advisory["exploited_day"] > day or advisory["flagged_day"] > known:
                 continue
-            exploited = (advisory["exploited_day"] is not None
-                         and advisory["exploited_day"] <= day
-                         and advisory["flagged_day"] <= known)
-            severity = self.severity_at(advisory_id, day)
-            facts[advisory_id] = (fix_after(severity), severity * (10 if exploited else 1),
-                                  exploited)
-        count = overdue = exploited_open = risk = 0
-        for deployment_id in self.order:
-            criticality = self.settings_at(deployment_id, day)[0]
-            accepts = self.accepts.get(deployment_id, NONE)
-            weight = late = 0
-            for advisory_id, opened in self.view(deployment_id, day, known)[0].items():
-                span, part, exploited = facts[advisory_id]
-                count += 1
-                exploited_open += exploited
-                if advisory_id in accepts and self.accepted_until(deployment_id, advisory_id,
-                                                                  day) is not None:
-                    continue
-                if day > opened + span:
-                    overdue += 1
-                    late += part
-                else:
-                    weight += part
-            risk += criticality * (weight + 5 * late)
+            number = totals.open_of.get(advisory_id, 0)
+            weight = totals.risk_of.get(advisory_id, 0)
+            for *_, of in later:
+                entry = of.get(advisory_id)
+                if entry:
+                    number += entry[0]
+                    weight += entry[1]
+            exploited_open += number
+            risk += 9 * weight              # ten times the weight (spec §11)
         return {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited_open, "risk": risk}
 
@@ -333,13 +423,6 @@ class State(History):
             self.counted[deployment_id] = now, exploited
         self.stale.clear()
 
-    def settle(self):
-        """Rebuild the deployments that late scans have left behind."""
-        for deployment_id, first in self.dirty.items():
-            self.rebuild(deployment_id, first)
-            self._touch(deployment_id)
-        self.dirty.clear()
-
     # --- records ----------------------------------------------------------------------
 
     def apply(self, record: dict):
@@ -348,9 +431,6 @@ class State(History):
         getattr(self, "_apply_" + record["k"])(record)
         if record["k"] not in ("reset", "none"):
             self.day = max(self.day, record["day"])
-            self.recent_summaries.clear()
-            if not self.bulk:
-                self.settle()
         if "idem" in record:
             caller, key, path, digest, status, response = record["idem"]
             self.responses[caller, key] = (path, digest, status, response)
@@ -360,9 +440,7 @@ class State(History):
 
     def _apply_reset(self, record):
         body = record["body"]
-        bulk = self.bulk
         self.__init__()
-        self.bulk = bulk
         for role in ("feed", "scanner", "ops"):
             self._give(role, body[f"{role}_token"])
         for team in body["teams"]:
@@ -464,8 +542,6 @@ class State(History):
         events[1].append(advisory_id)
         self.covering.pop(package, None)
         for deployment_id in self.running.get(package, ()):
-            if deployment_id in self.dirty:
-                continue                    # it is to be run through all this again
             held = self.held[deployment_id]
             holds = self.covered(advisory_id,
                                  self.deployments[deployment_id]["packages"][package])
@@ -482,6 +558,7 @@ class State(History):
         advisory = self.advisories[advisory_id]
         advisory["exploited_day"] = record.get("since", record["day"])
         advisory["flagged_day"] = record["day"]
+        self.flagged.append(advisory_id)
         for deployment_id in self.running.get(advisory["package"], ()):
             if advisory_id in self.held[deployment_id]:
                 self._touch(deployment_id)
@@ -531,12 +608,20 @@ class State(History):
             deployment["last_scan_day"] = day
             self.tops.pop(deployment_id, None)
         if late:
-            dated = self.late.setdefault(deployment_id, ([], []))
-            dated[0].append(known_on)
-            dated[1].append(day)
-            self.dirty[deployment_id] = min(day, self.dirty.get(deployment_id, day))
-        elif deployment_id not in self.dirty:
+            previous = ({} if not position
+                        else dict(zip(*history[1][position - 1][1:])))
+            self._late_scan(deployment_id, position, previous)
+        else:
             self._scanned(deployment_id, old, new, day)
+
+    def _late_scan(self, deployment_id: str, position: int, previous: dict):
+        """A scan older than the highest day: note what it changed of the past."""
+        changes = self.late_scan(deployment_id, position, previous, self.day)
+        if changes:
+            rows = self.corrections.setdefault(self.day, [])
+            rows.extend((first, end, deployment_id, *rest) for first, end, *rest in changes)
+            self.overlays.pop(self.day, None)
+        self._touch(deployment_id)
 
     def _scanned(self, deployment_id: str, old: dict, new: dict, day: int):
         """A scan newer than everything else: only what differs has to be looked at."""

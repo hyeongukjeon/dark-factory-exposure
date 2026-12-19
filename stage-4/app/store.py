@@ -42,11 +42,8 @@ def replay(data: bytes) -> State:
     gc.disable()
     try:
         state = State()
-        state.bulk = True
         for line in data.splitlines():
             state.apply(json.loads(line))
-        state.bulk = False
-        state.settle()
         gc.freeze()             # what was built lives on: never worth traversing
         return state
     finally:
