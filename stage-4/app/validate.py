@@ -210,8 +210,39 @@ def advisory_body(body):
 
 
 def exploited_body(body):
+    obj(body, ("day",), ("since",))
+    day = integer(body["day"], 0, name="day")
+    if "since" in body:
+        integer(body["since"], 0, day, name="since")
+    return body
+
+
+def amendment_body(body):
+    """New ranges, a new severity, or both. The versions in the ranges are checked separately,
+    in the advisory's ecosystem."""
+    obj(body, ("day",), ("ranges", "severity"))
+    integer(body["day"], 0, name="day")
+    if "ranges" not in body and "severity" not in body:
+        raise Invalid("an amendment needs ranges or severity")
+    if "ranges" in body:
+        array(body["ranges"], "ranges", low=1, high=10)
+    if "severity" in body:
+        integer(body["severity"], 0, 100, "severity")
+    return body
+
+
+def withdrawal_body(body):
     obj(body, ("day",))
     integer(body["day"], 0, name="day")
+    return body
+
+
+def acceptance_body(body):
+    obj(body, ("deployment_id", "advisory_id", "until", "day"))
+    ident(body["deployment_id"], "deployment_id")
+    ident(body["advisory_id"], "advisory_id")
+    day = integer(body["day"], 0, name="day")
+    integer(body["until"], day, name="until")
     return body
 
 

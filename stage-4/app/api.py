@@ -12,8 +12,10 @@ from urllib.parse import parse_qs, unquote
 
 from . import validate, versions, web
 from .planner import plan
+from .history import LATE
 from .state import State
-from .store import BadDocument, Store, encode, open_document, replay
+from .store import (FIRST_FORMAT, FORMAT, BadDocument, Store, encode, open_document,
+                    replay)
 
 DASHBOARD = web.page()
 # the longest a read waits for a plan being worked out, should one ever overrun
@@ -88,6 +90,9 @@ class Api:
             (r"/plans", {"POST": (("ops",), self.plan)}),
             (r"/yanks", {"POST": (("feed",), self.yank)}),
             (r"/freezes", {"POST": (("team", "ops"), self.freeze)}),
+            (r"/advisories/([^/]+)/amendments", {"POST": (("feed",), self.amend)}),
+            (r"/advisories/([^/]+)/withdrawal", {"POST": (("feed",), self.withdraw)}),
+            (r"/acceptances", {"POST": (("team", "ops"), self.accept)}),
         )]
 
     def handle(self, method: str, target: str, headers, body: bytes):
@@ -134,11 +139,12 @@ class Api:
 
     # --- writes -----------------------------------------------------------------------
 
-    def write(self, request, validator, action, path_check=None):
+    def write(self, request, validator, action, path_check=None, body_check=None, late=0):
         """The common course of the POSTs that carry an idempotency key.
 
         `action(body, *ids)` returns (record, status, response) or raises a `Refusal` for
-        what the state does not allow."""
+        what the state does not allow. `body_check` is what of the body's validity depends on
+        the ids in the path; `late` is how far below the highest day this request may be."""
         body, problem, digest = None, None, None
         key = header_text(request.headers, "Idempotency-Key")
         try:
@@ -157,9 +163,17 @@ class Api:
                     path_check(*request.ids)
                 if problem:
                     raise problem
+                if body_check:
+                    try:
+                        body_check(body, *request.ids)
+                    except validate.Invalid as exc:
+                        raise invalid(str(exc)) from exc
                 journal = self.journal
                 seen = self.state.responses.get((caller, key))
-                stale = seen is None and body["day"] < self.state.day
+                earliest = self.state.day
+                if late:
+                    earliest = max(earliest - late, self.state.late_floor)
+                stale = seen is None and body["day"] < earliest
             if seen:
                 path, earlier, status, response = seen
                 if (path, earlier) != (request.path_id, digest):
@@ -172,7 +186,7 @@ class Api:
                 try:
                     if stale:
                         raise Refusal(409, "stale_time",
-                                      f"day {body['day']} is before day {self.state.day}")
+                                      f"day {body['day']} is before day {earliest}")
                     record, status, answer = action(body, *request.ids)
                     response = dumps(answer)
                 except Refusal as refusal:
@@ -227,7 +241,8 @@ class Api:
             of, name = validate.package_of(body)
             answer = {"advisory_id": body["advisory_id"], "ecosystem": of, "package": name,
                       **{field: body[field] for field in ("ranges", "severity", "likelihood")},
-                      "published_day": body["day"], "exploited_day": None}
+                      "published_day": body["day"], "exploited_day": None,
+                      "amended_day": None, "withdrawn_day": None}
             return {"k": "advisory", **body}, 201, {"advisory": answer}
         return self.write(request, validate.advisory_body, action)
 
@@ -236,16 +251,63 @@ class Api:
         of, name = advisory["package"]
         return {"advisory_id": advisory_id, "ecosystem": of, "package": name,
                 **{field: advisory[field] for field in
-                   ("ranges", "severity", "likelihood", "published_day", "exploited_day")}}
+                   ("ranges", "severity", "likelihood", "published_day", "exploited_day",
+                    "amended_day", "withdrawn_day")}}
+
+    def standing_advisory(self, advisory_id: str) -> dict:
+        advisory = self.state.advisories[advisory_id]
+        if advisory["withdrawn_day"] is not None:
+            raise Refusal(409, "withdrawn", "this advisory has been withdrawn")
+        return advisory
 
     def exploited(self, request):
         def action(body, advisory_id):
-            if self.state.advisories[advisory_id]["exploited_day"] is not None:
+            advisory = self.standing_advisory(advisory_id)
+            if advisory["exploited_day"] is not None:
                 raise Refusal(409, "already_exploited", "already flagged as exploited")
-            answer = {**self.advisory_record(advisory_id), "exploited_day": body["day"]}
+            since = body.get("since", body["day"])
+            if since < advisory["published_day"]:
+                raise Refusal(409, "before_publication", "since is before the publication")
+            answer = {**self.advisory_record(advisory_id), "exploited_day": since}
             return ({"k": "exploit", "advisory_id": advisory_id, **body}, 200,
                     {"advisory": answer})
         return self.write(request, validate.exploited_body, action, self.known_advisory)
+
+    def amend(self, request):
+        def action(body, advisory_id):
+            self.standing_advisory(advisory_id)
+            values = {name: body[name] for name in ("ranges", "severity") if name in body}
+            answer = {**self.advisory_record(advisory_id), **values, "amended_day": body["day"]}
+            record = {"k": "amend", "advisory_id": advisory_id, **body}
+            return record, 200, {"advisory": answer}
+
+        def ranges_of_its_ecosystem(body, advisory_id):
+            of = self.state.advisories[advisory_id]["package"][0]
+            for row in body.get("ranges", ()):
+                validate.version_range(row, of)
+        return self.write(request, validate.amendment_body, action, self.known_advisory,
+                          ranges_of_its_ecosystem)
+
+    def withdraw(self, request):
+        def action(body, advisory_id):
+            self.standing_advisory(advisory_id)
+            answer = {**self.advisory_record(advisory_id), "withdrawn_day": body["day"]}
+            record = {"k": "withdraw", "advisory_id": advisory_id, **body}
+            return record, 200, {"advisory": answer}
+        return self.write(request, validate.withdrawal_body, action, self.known_advisory)
+
+    def accept(self, request):
+        def action(body):
+            # the deployment is named in the body, so it is looked up with the state
+            deployment_id, advisory_id = body["deployment_id"], body["advisory_id"]
+            self.visible(request.caller, deployment_id)
+            if advisory_id not in self.state.held[deployment_id]:
+                raise Refusal(409, "not_exposed", "there is no open exposure to accept")
+            record = {"k": "accept", **body}
+            answer = {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                      "from": body["day"], "until": body["until"]}
+            return record, 201, {"acceptance": answer}
+        return self.write(request, validate.acceptance_body, action)
 
     def deployment_record(self, deployment_id: str, **changes) -> dict:
         deployment = {**self.state.deployments[deployment_id], **changes}
@@ -268,11 +330,14 @@ class Api:
                                   f"{of} {name} {version} has not been released")
             record = {"k": "scan", "deployment_id": deployment_id, "day": body["day"],
                       "packages": packages}
-            answer = self.deployment_record(
-                deployment_id, last_scan_day=body["day"],
-                packages={(of, name): version for of, name, version in packages})
-            return record, 200, {"deployment": answer}
-        return self.write(request, validate.scan_body, action, self.deployment_exists)
+            # the deployment as it then is: a late scan may be older than what it runs
+            last = self.state.deployments[deployment_id]["last_scan_day"]
+            then = ({} if last is not None and body["day"] < last else
+                    {"last_scan_day": body["day"],
+                     "packages": {(of, name): version for of, name, version in packages}})
+            return record, 200, {"deployment": self.deployment_record(deployment_id, **then)}
+        return self.write(request, validate.scan_body, action, self.deployment_exists,
+                          late=LATE)
 
     def change(self, request):
         def action(body, deployment_id):
@@ -299,12 +364,17 @@ class Api:
     def plan(self, request):
         def action(body):
             state, day, slots = self.state, body["day"], body["slots"]
-            if day in state.planned:
+            if day in state.plans:
                 raise Refusal(409, "already_planned", "this day already has a plan")
             self.no_plan.clear()
             gc.disable()            # a collection would add to the time, and there is no rush
-            upgrades = plan(day, slots, state.deployments, state.releases, state.advisories,
-                            state.open, state.freezes)
+            standing = {advisory_id: advisory
+                        for advisory_id, advisory in state.advisories.items()
+                        if advisory["withdrawn_day"] is None}
+            recent = {then: upgrades for then, upgrades in state.plans.items()
+                      if day - LATE <= then < day}
+            upgrades = plan(day, slots, state.deployments, state.releases, standing,
+                            state.open, state.freezes, state.accepted_on(day), recent)
             record = {"k": "plan", "day": day, "slots": slots, "upgrades": upgrades}
             return record, 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
         with self.planning:
@@ -342,6 +412,20 @@ class Api:
                 return day
         raise invalid(f"as_of is a day from {self.state.floor} to {self.state.day}")
 
+    def known(self, query: dict, day):
+        """The day `known` names, or None without one; `day` is what `as_of` named. Called
+        with the lock held."""
+        value = query.get("known", [None])[0]
+        if value is None:
+            return None
+        if day is None:
+            raise invalid("known comes with as_of")
+        low = max(day, self.state.late_floor)
+        if len(value) <= validate.MAX_DIGITS and re.fullmatch(r"[0-9]+", value):
+            if low <= int(value) <= self.state.day:
+                return int(value)
+        raise invalid(f"known is a day from {low} to {self.state.day}")
+
     def get_deployment(self, request):
         query = parse_qs(request.query, keep_blank_values=True)
         deployment_id = request.ids[0]
@@ -378,7 +462,7 @@ class Api:
                 raise invalid("ecosystem is one of " + ", ".join(versions.ECOSYSTEMS))
             day = self.as_of(query)
             rows, more = self.state.exposures(deployment_ids, after, int(limit), ecosystem,
-                                              day)
+                                              day, self.known(query, day))
         return 200, dumps({"exposures": rows, "has_more": more}).encode("ascii")
 
     def summary(self, request):
@@ -386,7 +470,8 @@ class Api:
         with self.lock:
             self.caller(request)
             day = self.as_of(query)
-            answer = (self.state.summary_at(day) if self.state.past(day)
+            known = self.known(query, day)
+            answer = (self.state.summary_at(day, known) if self.state.past(day)
                       else self.state.summary())
         return 200, dumps(answer).encode("ascii")
 
@@ -411,14 +496,18 @@ class Api:
 
     def import_(self, request):
         try:
-            data, earlier = open_document(validate.parse(request.body))
+            data, form = open_document(validate.parse(request.body))
             state: State = replay(data)
         except (validate.Invalid, BadDocument) as exc:
             raise invalid(str(exc)) from exc
-        if earlier:
-            # An earlier stage may have compacted what it knew of the past, so reads go back
-            # no further than its last day. Journalled, to survive restarts and exports.
-            floor = {"k": "floor", "day": state.day}
+        # An earlier stage did not keep when it learnt things: no late scan and no `known`
+        # reaches before its last day. Stages 1 and 2 may also have compacted the past, so
+        # `as_of` goes back no further. Journalled, to survive restarts and exports.
+        floors = [] if form == FORMAT else ["late_floor"]
+        if form == FIRST_FORMAT:
+            floors.append("floor")
+        for kind in floors:
+            floor = {"k": kind, "day": state.day}
             state.apply(floor)
             data += encode(floor)
         with self.writing, self.lock:

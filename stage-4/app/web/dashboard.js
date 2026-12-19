@@ -56,13 +56,20 @@ function exposureRow(exposure) {
   via.dataset.none = String(exposure.via.length === 0);
   const badge = cell("span", "badge", id + "-state", state);
   badge.dataset.state = state;
+  const status = cell("span", "status", null, "");
+  status.append(badge);
+  if (exposure.accepted_until !== null) {
+    status.append(cell("span", "accepted", `accepted-${exposure.deployment_id}/${exposure.advisory_id}`,
+      `accepted until ${exposure.accepted_until}`));
+    row.classList.add("is-accepted");
+  }
   row.append(
     cell("span", "ids", null, `${exposure.deployment_id} · ${exposure.advisory_id}`),
     cell("strong", "package", id + "-package", `${exposure.ecosystem} ${exposure.package}`),
     cell("span", "version", id + "-version", exposure.version),
     via,
     cell("span", "due", id + "-due", String(exposure.fix_by)),
-    badge,
+    status,
   );
   return row;
 }

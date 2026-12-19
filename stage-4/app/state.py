@@ -5,27 +5,27 @@ journal after a restart or an import, so the two cannot drift apart. It must not
 record the service wrote: every check happens before the record is written.
 
 A replay may apply millions of openings and closings (spec §2 bounds how long an import may
-take), so applying a record only keeps `held`, the open exposures, and the little history that reads
-of the past need. What is derived from them, the sorted lists, the top-level packages and the
-summary's totals, is brought up to date when it is read.
+take), so applying a record only keeps the exposures (see `history`) up to date. What is derived
+from them, the sorted lists, the top-level packages and the summary's totals, is brought up to
+date when it is read. A late scan leaves its deployment to be rebuilt by `settle`: at once while
+serving, and only once, at the end, during a replay.
 
-Reading the past (`as_of`) shows the fleet as it stood at the end of a day. Records arrive in
-day order, so for each thing that changes it is enough to keep, per day on which it changed,
-its value at the end of that day: what each deployment ran, its criticality and windows, and
-when exposures that have since closed were open. Releases and advisories only ever gain facts
-that carry their own day.
+Reading the past (`as_of`, `known`) shows the fleet as it stood at the end of a day. Changes,
+advisories' revisions and acceptances never carry a day below the highest accepted one, so each
+is found by its own day; scans and exploit flags can also say something about earlier days, and
+keep the day on which that became known.
 """
+import heapq
 from bisect import bisect_left, bisect_right
 from sys import intern
 
 from . import versions
+from .history import History, NONE, close
 from .validate import package_of
 
-# the spellings of one package's versions whose covering advisories are kept
-CACHED_VERSIONS = 256
-NONE: frozenset = frozenset()
-# past days whose summary is kept: what happened on them can no longer change
-CACHED_SUMMARIES = 1024
+# summaries of past days as known on a day before the highest: these can never change
+CACHED_SUMMARIES = 20000
+NEVER = float("inf")        # the fix-by day of an accepted exposure, as the totals see it
 
 
 def fix_after(severity: int) -> int:
@@ -39,18 +39,9 @@ def fix_after(severity: int) -> int:
     return 180
 
 
-def _keep(history: tuple, day: int, value):
-    """Note the value something has at the end of `day`, as of now."""
-    days, values = history
-    if days[-1:] == [day]:
-        values[-1] = value
-    else:
-        days.append(day)
-        values.append(value)
-
-
-class State:
+class State(History):
     def __init__(self):
+        super().__init__()
         self.teams: set = set()
         self.deployments: dict = {}    # id -> team_id, criticality, windows, packages, last_scan_day
         self.order: list = []          # deployment ids, sorted
@@ -59,36 +50,30 @@ class State:
         self.current: dict = {}        # caller -> current token
         self.used_tokens: set = set()  # every token any caller holds or has held
         self.day = 0                   # highest accepted day
-        self.floor = 0                 # the oldest day that can be read back (see the import)
+        self.seq = 0                   # records applied: the order within a day
+        self.floor = 0                 # the oldest day `as_of` may name (see the import)
+        self.late_floor = 0            # the oldest day of a scan or of `known` (likewise)
         # a package is (ecosystem, name); a version is identified by `versions.key`
-        # package -> {version key: version, day, yanked, requires (as published), needs}
-        self.releases: dict = {}
         self.freezes: dict = {}        # deployment id -> [(from, until)], only the frozen ones
-        self.advisories: dict = {}     # id -> package, ranges, severity, likelihood, days
-        self.bounds: dict = {}         # advisory id -> [(introduced key, fixed key)]
-        self.by_package: dict = {}     # package -> [advisory id]
-        self.running: dict = {}        # package -> {deployment id}
-        self.covering: dict = {}       # package -> {version: {advisory id that holds it}}
-        # the open exposures: deployment id -> {advisory id: opened day}. A deployment holds
-        # an advisory exactly when it runs a version of the package that the advisory covers.
-        self.held: dict = {}
-        # the history that reads of the past need, per deployment:
-        # advisory id -> [opened, closed, opened, closed, ...] of the exposures that closed
-        self.closed: dict = {}
-        # ([days], [what it ran at the end of that day, as (packages, versions)])
-        self.scans: dict = {}
-        self.package_lists: dict = {}  # one copy of each list of packages those name
+        # deployment id -> {advisory id: ([from], [highest until of those so far])}
+        self.accepts: dict = {}
+        self.running: dict = {}        # package -> {deployment id}, as of the latest scans
+        self.package_lists: dict = {}  # one copy of each list of packages scans name
         self.settings: dict = {}       # ([days], [(criticality, windows) at the end of it])
+        self.plans: dict = {}          # day -> the plan's upgrades
+        self.responses: dict = {}      # (caller, key) -> (path, body hash, status, response)
+        self.bulk = False              # replaying: rebuild only once, at the end
+        self.dirty: dict = {}          # deployment id -> the first day its exposures are wrong
         # derived
         self.tops: dict = {}           # deployment id -> {package: its top-level packages}
-        self.past_summaries: dict = {} # day -> summary
+        self.past_summaries: dict = {} # (day, known) -> summary, for known < the highest day
+        self.recent_summaries: dict = {}    # day -> summary as known now
         self.sorted: dict = {}         # deployment id -> {ecosystem or None: [advisory id]}
         self.stale: set = set()        # deployment ids the totals below are behind on
         self.counted: dict = {}        # deployment id -> its part of the totals
         self.buckets: dict = {}        # fix_by -> [open exposures, sum of weight before overdue]
+        self.expiring: list = []       # heap of (until, deployment id) of counted acceptances
         self.exploited_open = 0
-        self.planned: set = set()      # days that have a plan
-        self.responses: dict = {}      # (caller, key) -> (path, body hash, status, response)
 
     # --- queries ----------------------------------------------------------------------
 
@@ -99,25 +84,30 @@ class State:
                 for deployment_id, held in self.held.items()
                 for advisory_id, day in held.items()}
 
-    def covered(self, advisory_id: str, version: str) -> bool:
-        """Whether `version` lies inside one of the advisory's ranges."""
-        key = versions.key(self.advisories[advisory_id]["package"][0], version)
-        return any((low is None or key >= low) and (high is None or key < high)
-                   for low, high in self.bounds[advisory_id])
-
-    def covers(self, package: tuple, version: str) -> frozenset:
-        """The advisories of `package` that hold `version`."""
-        cache = self.covering.get(package)
-        if cache is None:
-            cache = self.covering[package] = {}
-        found = cache.get(version)
-        if found is None:
-            if len(cache) >= CACHED_VERSIONS:
-                cache.clear()
-            found = cache[version] = frozenset(
-                advisory_id for advisory_id in self.by_package.get(package, ())
-                if self.covered(advisory_id, version))
+    def accepted_on(self, day: int) -> dict:
+        """(deployment id, advisory id) -> until, of the open exposures accepted on `day`, a
+        day no lower than the highest accepted one."""
+        found = {}
+        for deployment_id, accepts in self.accepts.items():
+            held = self.held[deployment_id]
+            for advisory_id in accepts:
+                if advisory_id in held:
+                    until = self.accepted_until(deployment_id, advisory_id, day)
+                    if until is not None:
+                        found[deployment_id, advisory_id] = until
         return found
+
+    def accepted_until(self, deployment_id: str, advisory_id: str, day: int):
+        """The highest `until` of the acceptances covering `day`, or None."""
+        accepts = self.accepts.get(deployment_id)
+        found = accepts and accepts.get(advisory_id)
+        if not found:
+            return None
+        firsts, tops = found
+        position = bisect_right(firsts, day)
+        if position and tops[position - 1] >= day:
+            return tops[position - 1]
+        return None
 
     # A `day` below the highest accepted one reads the past; the highest itself (or none) is
     # the present.
@@ -125,18 +115,21 @@ class State:
     def past(self, day) -> bool:
         return day is not None and day < self.day
 
-    def exposures(self, deployment_ids: list, after, limit: int, ecosystem=None, day=None):
+    def exposures(self, deployment_ids: list, after, limit: int, ecosystem=None, day=None,
+                  known=None):
         """Up to `limit` exposures of `deployment_ids` (sorted) that sort after `after`, of one
-        ecosystem's packages if `ecosystem` is given, open now or at the end of `day`, as spec
-        §9 writes them, and whether more follow."""
+        ecosystem's packages if `ecosystem` is given, open now or at the end of `day` as known
+        at the end of day `known`, as spec §9 writes them, and whether more follow."""
         rows: list = []
         past = self.past(day)
         today = day if past else self.day
+        if known is None:
+            known = self.day
         start = 0 if after is None else bisect_left(deployment_ids, after[0])
         for index in range(start, len(deployment_ids)):
             deployment_id = deployment_ids[index]
             if past:
-                held = self.held_at(deployment_id, day)
+                held, packages = self.view(deployment_id, day, known)
                 advisories = self._of_ecosystem(sorted(held), ecosystem)
             else:
                 held = self.held[deployment_id]
@@ -148,7 +141,6 @@ class State:
             if len(rows) == limit:
                 return rows, True
             if past:
-                packages = self.ran_at(deployment_id, day)[0]
                 via = self.via(packages)
             else:
                 packages = self.deployments[deployment_id]["packages"]
@@ -160,15 +152,20 @@ class State:
                 advisory = self.advisories[advisory_id]
                 package = advisory["package"]
                 opened = held[advisory_id]
-                fix_by = opened + fix_after(advisory["severity"])
+                severity = (self.severity_at(advisory_id, day) if past
+                            else advisory["severity"])
+                fix_by = opened + fix_after(severity)
                 exploited = advisory["exploited_day"]
+                accepted = self.accepted_until(deployment_id, advisory_id, today)
                 rows.append({
                     "deployment_id": deployment_id, "advisory_id": advisory_id,
                     "ecosystem": package[0], "package": package[1],
                     "version": packages[package], "via": via[package],
                     "opened_day": opened, "fix_by": fix_by,
-                    "exploited": exploited is not None and exploited <= today,
-                    "overdue": today > fix_by})
+                    "exploited": (exploited is not None and exploited <= today
+                                  and (not past or advisory["flagged_day"] <= known)),
+                    "overdue": accepted is None and today > fix_by,
+                    "accepted_until": accepted})
         return rows, False
 
     def listed(self, deployment_id: str, ecosystem=None) -> list:
@@ -219,24 +216,6 @@ class State:
 
     # --- the past ---------------------------------------------------------------------
 
-    def held_at(self, deployment_id: str, day: int) -> dict:
-        """advisory id -> opened day, of the exposures open at the end of `day`."""
-        held = {advisory_id: opened for advisory_id, opened in self.held[deployment_id].items()
-                if opened <= day}
-        for advisory_id, marks in self.closed.get(deployment_id, {}).items():
-            position = bisect_right(marks, day)
-            if position & 1:                    # opened by then and not yet closed
-                held[advisory_id] = marks[position - 1]
-        return held
-
-    def ran_at(self, deployment_id: str, day: int):
-        """What the latest scan up to the end of `day` reported, and that scan's day."""
-        days, ran = self.scans.get(deployment_id, ((), ()))
-        position = bisect_right(days, day)
-        if not position:
-            return {}, None
-        return dict(zip(*ran[position - 1])), days[position - 1]
-
     def settings_at(self, deployment_id: str, day: int) -> tuple:
         days, values = self.settings[deployment_id]
         return values[bisect_right(days, day) - 1]
@@ -248,29 +227,43 @@ class State:
         return {"criticality": criticality, "windows": windows, "packages": packages,
                 "last_scan_day": last_scan_day}
 
-    def summary_at(self, day: int) -> dict:
-        """The summary as it stood at the end of a day before the highest accepted one."""
-        found = self.past_summaries.get(day)
+    def summary_at(self, day: int, known=None) -> dict:
+        """The summary of a day before the highest accepted one, as known at the end of day
+        `known` (now, without one)."""
+        if known is None or known == self.day:
+            cache, key, known = self.recent_summaries, day, self.day
+        else:
+            cache, key = self.past_summaries, (day, known)
+        found = cache.get(key)
         if found is None:
-            if len(self.past_summaries) >= CACHED_SUMMARIES:
-                self.past_summaries.clear()
-            found = self.past_summaries[day] = self._summary_of(day)
+            if len(cache) >= CACHED_SUMMARIES:
+                cache.clear()
+            found = cache[key] = self._summary_of(day, known)
         return found
 
-    def _summary_of(self, day: int) -> dict:
+    def _summary_of(self, day: int, known: int) -> dict:
         facts = {}                  # advisory id -> (days to fix-by, weight, exploited by then)
         for advisory_id, advisory in self.advisories.items():
-            exploited = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
-            facts[advisory_id] = (fix_after(advisory["severity"]),
-                                  advisory["severity"] * (10 if exploited else 1), exploited)
+            if advisory["published_day"] > day:
+                continue
+            exploited = (advisory["exploited_day"] is not None
+                         and advisory["exploited_day"] <= day
+                         and advisory["flagged_day"] <= known)
+            severity = self.severity_at(advisory_id, day)
+            facts[advisory_id] = (fix_after(severity), severity * (10 if exploited else 1),
+                                  exploited)
         count = overdue = exploited_open = risk = 0
         for deployment_id in self.order:
             criticality = self.settings_at(deployment_id, day)[0]
+            accepts = self.accepts.get(deployment_id, NONE)
             weight = late = 0
-            for advisory_id, opened in self.held_at(deployment_id, day).items():
+            for advisory_id, opened in self.view(deployment_id, day, known)[0].items():
                 span, part, exploited = facts[advisory_id]
                 count += 1
                 exploited_open += exploited
+                if advisory_id in accepts and self.accepted_until(deployment_id, advisory_id,
+                                                                  day) is not None:
+                    continue
                 if day > opened + span:
                     overdue += 1
                     late += part
@@ -303,6 +296,8 @@ class State:
 
     def _count(self):
         """Bring the totals up to date."""
+        while self.expiring and self.expiring[0][0] < self.day:
+            self.stale.add(heapq.heappop(self.expiring)[1])
         for deployment_id in self.stale:
             before, exploited = self.counted.get(deployment_id, ({}, 0))
             for fix_by, (number, weight) in before.items():
@@ -313,6 +308,7 @@ class State:
                     del self.buckets[fix_by]
             self.exploited_open -= exploited
             criticality = self.deployments[deployment_id]["criticality"]
+            accepts = self.accepts.get(deployment_id, NONE)
             now: dict = {}
             exploited = 0
             for advisory_id, opened in self.held[deployment_id].items():
@@ -322,7 +318,11 @@ class State:
                 if advisory["exploited_day"] is not None:
                     weight *= 10
                     exploited += 1
-                part = now.setdefault(opened + fix_after(severity), [0, 0])
+                fix_by = opened + fix_after(severity)
+                if advisory_id in accepts and self.accepted_until(deployment_id, advisory_id,
+                                                                  self.day) is not None:
+                    fix_by, weight = NEVER, 0
+                part = now.setdefault(fix_by, [0, 0])
                 part[0] += 1
                 part[1] += weight
             for fix_by, (number, weight) in now.items():
@@ -333,13 +333,24 @@ class State:
             self.counted[deployment_id] = now, exploited
         self.stale.clear()
 
+    def settle(self):
+        """Rebuild the deployments that late scans have left behind."""
+        for deployment_id, first in self.dirty.items():
+            self.rebuild(deployment_id, first)
+            self._touch(deployment_id)
+        self.dirty.clear()
+
     # --- records ----------------------------------------------------------------------
 
     def apply(self, record: dict):
         """Carry out one journal record."""
+        self.seq += 1
         getattr(self, "_apply_" + record["k"])(record)
         if record["k"] not in ("reset", "none"):
             self.day = max(self.day, record["day"])
+            self.recent_summaries.clear()
+            if not self.bulk:
+                self.settle()
         if "idem" in record:
             caller, key, path, digest, status, response = record["idem"]
             self.responses[caller, key] = (path, digest, status, response)
@@ -349,7 +360,9 @@ class State:
 
     def _apply_reset(self, record):
         body = record["body"]
+        bulk = self.bulk
         self.__init__()
+        self.bulk = bulk
         for role in ("feed", "scanner", "ops"):
             self._give(role, body[f"{role}_token"])
         for team in body["teams"]:
@@ -369,6 +382,9 @@ class State:
 
     def _apply_floor(self, record):
         self.floor = record["day"]
+
+    def _apply_late_floor(self, record):
+        self.late_floor = record["day"]
 
     def _give(self, caller: str, token: str):
         old = self.current.get(caller)
@@ -399,48 +415,131 @@ class State:
         self.freezes.setdefault(record["deployment_id"], []).append(
             (record["from"], record["until"]))
 
+    def _apply_accept(self, record):
+        deployment_id, advisory_id = record["deployment_id"], record["advisory_id"]
+        firsts, tops = self.accepts.setdefault(deployment_id, {}).setdefault(advisory_id,
+                                                                             ([], []))
+        firsts.append(record["day"])            # never lower than the one before
+        tops.append(max(record["until"], tops[-1]) if tops else record["until"])
+        heapq.heappush(self.expiring, (record["until"], deployment_id))
+        self.stale.add(deployment_id)
+
     def _apply_advisory(self, record):
         advisory_id, package = record["advisory_id"], package_of(record)
         self.advisories[advisory_id] = {
             "package": package, "ranges": record["ranges"], "severity": record["severity"],
             "likelihood": record["likelihood"], "published_day": record["day"],
-            "exploited_day": None}
-        self.bounds[advisory_id] = [
-            tuple(None if row[end] is None else versions.key(package[0], row[end])
-                  for end in ("introduced", "fixed")) for row in record["ranges"]]
+            "exploited_day": None, "flagged_day": None, "amended_day": None,
+            "withdrawn_day": None}
         self.by_package.setdefault(package, []).append(advisory_id)
+        self.revisions[advisory_id] = [], [], []
+        self._revise(advisory_id, record["day"], _bounds(package, record["ranges"]))
+
+    def _apply_amend(self, record):
+        advisory_id = record["advisory_id"]
+        advisory = self.advisories[advisory_id]
+        for name in ("ranges", "severity"):
+            if name in record:
+                advisory[name] = record[name]
+        advisory["amended_day"] = record["day"]
+        self._revise(advisory_id, record["day"], _bounds(advisory["package"],
+                                                         advisory["ranges"]))
+
+    def _apply_withdraw(self, record):
+        advisory_id = record["advisory_id"]
+        self.advisories[advisory_id]["withdrawn_day"] = record["day"]
+        self._revise(advisory_id, record["day"], [])
+
+    def _revise(self, advisory_id: str, day: int, bounds: list):
+        """The advisory covers `bounds`, with its current severity, from now on."""
+        advisory = self.advisories[advisory_id]
+        package, moment = advisory["package"], (day, self.seq)
+        self.bounds[advisory_id] = bounds
+        moments, then_bounds, severities = self.revisions[advisory_id]
+        moments.append(moment)
+        then_bounds.append(bounds)
+        severities.append(advisory["severity"])
+        events = self.events.setdefault(package, ([], []))
+        events[0].append(moment)
+        events[1].append(advisory_id)
         self.covering.pop(package, None)
         for deployment_id in self.running.get(package, ()):
-            if self.covered(advisory_id, self.deployments[deployment_id]["packages"][package]):
-                self.held[deployment_id][advisory_id] = record["day"]
-                self._touch(deployment_id)
+            if deployment_id in self.dirty:
+                continue                    # it is to be run through all this again
+            held = self.held[deployment_id]
+            holds = self.covered(advisory_id,
+                                 self.deployments[deployment_id]["packages"][package])
+            if holds and advisory_id not in held:
+                held[advisory_id] = day
+            elif not holds and advisory_id in held:
+                close(held, self.closed.setdefault(deployment_id, {}), advisory_id, day)
+            elif not holds:
+                continue
+            self._touch(deployment_id)
 
     def _apply_exploit(self, record):
         advisory_id = record["advisory_id"]
         advisory = self.advisories[advisory_id]
-        advisory["exploited_day"] = record["day"]
+        advisory["exploited_day"] = record.get("since", record["day"])
+        advisory["flagged_day"] = record["day"]
         for deployment_id in self.running.get(advisory["package"], ()):
             if advisory_id in self.held[deployment_id]:
                 self._touch(deployment_id)
 
     def _apply_change(self, record):
-        deployment_id = record["deployment_id"]
+        deployment_id, day = record["deployment_id"], record["day"]
         deployment = self.deployments[deployment_id]
         if "criticality" in record:
             deployment["criticality"] = record["criticality"]
             self._touch(deployment_id)
         if "windows" in record:
             deployment["windows"] = record["windows"]
-        _keep(self.settings[deployment_id], record["day"],
-              (deployment["criticality"], deployment["windows"]))
+        days, values = self.settings[deployment_id]
+        if days[-1] != day:
+            days.append(day)
+            values.append(None)
+        values[-1] = deployment["criticality"], deployment["windows"]
 
     def _apply_scan(self, record):
         deployment_id, day = record["deployment_id"], record["day"]
-        deployment = self.deployments[deployment_id]
-        old = deployment["packages"]
         # rows are [ecosystem, name, version]; stage 1 wrote [name, version]
         rows = (row if len(row) == 3 else [versions.DEFAULT, *row] for row in record["packages"])
         new = {(of, name): version for of, name, version in sorted(rows)}
+        late = day < self.day
+        known_on = self.day if late else day
+        history = self.scans.get(deployment_id)
+        if history is None:
+            history = self.scans[deployment_id] = [], []
+        moment = day, self.seq
+        position = bisect_right(history[0], moment)
+        latest = position == len(history[0])
+        # a quarter has tens of thousands of scans: keep each compact
+        names = tuple(new)
+        history[0].insert(position, moment)
+        history[1].insert(position, (known_on, self.package_lists.setdefault(names, names),
+                                     tuple(map(intern, new.values()))))
+        deployment = self.deployments[deployment_id]
+        old = deployment["packages"]
+        if latest:
+            for package in new:
+                if package not in old:
+                    self.running.setdefault(package, set()).add(deployment_id)
+            for package in old:
+                if package not in new:
+                    self.running[package].discard(deployment_id)
+            deployment["packages"] = new
+            deployment["last_scan_day"] = day
+            self.tops.pop(deployment_id, None)
+        if late:
+            dated = self.late.setdefault(deployment_id, ([], []))
+            dated[0].append(known_on)
+            dated[1].append(day)
+            self.dirty[deployment_id] = min(day, self.dirty.get(deployment_id, day))
+        elif deployment_id not in self.dirty:
+            self._scanned(deployment_id, old, new, day)
+
+    def _scanned(self, deployment_id: str, old: dict, new: dict, day: int):
+        """A scan newer than everything else: only what differs has to be looked at."""
         held = self.held[deployment_id]
         closing: list = []
         changed = False
@@ -448,11 +547,7 @@ class State:
             before = old.get(package)
             if before == version:
                 continue
-            if before is None:
-                self.running.setdefault(package, set()).add(deployment_id)
-                gone = NONE
-            else:
-                gone = self.covers(package, before)
+            gone = NONE if before is None else self.covers(package, before)
             come = self.covers(package, version)
             if gone != come:          # an exposure that stays open keeps its opening day
                 changed = True
@@ -461,42 +556,24 @@ class State:
                     held[advisory_id] = day
         for package, version in old.items():
             if package not in new:
-                self.running[package].discard(deployment_id)
                 gone = self.covers(package, version)
                 if gone:
                     changed = True
                     closing.extend(gone)
         if closing:
-            self._close(deployment_id, closing, day)
-        deployment["packages"] = new
-        deployment["last_scan_day"] = day
-        history = self.scans.get(deployment_id)
-        if history is None:
-            history = self.scans[deployment_id] = [], []
-        # a quarter has tens of thousands of scans: keep each compact
-        names = tuple(new)
-        _keep(history, day, (self.package_lists.setdefault(names, names),
-                             tuple(map(intern, new.values()))))
-        self.tops.pop(deployment_id, None)
+            marks = self.closed.setdefault(deployment_id, {})
+            for advisory_id in closing:
+                close(held, marks, advisory_id, day)
         if changed:
             self._touch(deployment_id)
 
-    def _close(self, deployment_id: str, advisory_ids: list, day: int):
-        """End exposures, keeping when they were open. (A replay may do this millions of
-        times.)"""
-        held = self.held[deployment_id]
-        marks = self.closed.get(deployment_id)
-        if marks is None:
-            marks = self.closed[deployment_id] = {}
-        for advisory_id in advisory_ids:
-            opened = held.pop(advisory_id)
-            if opened < day:        # one that opened today was open at the end of no day
-                found = marks.get(advisory_id)
-                if found is None:
-                    marks[advisory_id] = [opened, day]
-                else:
-                    found.append(opened)
-                    found.append(day)
-
     def _apply_plan(self, record):
-        self.planned.add(record["day"])
+        self.plans[record["day"]] = [
+            {"deployment_id": row["deployment_id"], "ecosystem": package_of(row)[0],
+             "package": row["package"], "version": row["version"]}
+            for row in record["upgrades"]]
+
+
+def _bounds(package: tuple, ranges: list) -> list:
+    return [tuple(None if row[end] is None else versions.key(package[0], row[end])
+                  for end in ("introduced", "fixed")) for row in ranges]

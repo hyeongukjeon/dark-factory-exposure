@@ -15,9 +15,10 @@ import zlib
 
 from .state import State
 
-FORMAT = "exposure-export-3"
-# what the stage-1 and stage-2 services export; such a journal limits how far back reads go
-EARLIER_FORMAT = "exposure-export-1"
+FORMAT = "exposure-export-4"
+# what earlier services export: stage 3, and stages 1 and 2
+THIRD_FORMAT = "exposure-export-3"
+FIRST_FORMAT = "exposure-export-1"
 # The journal is compressed a piece at a time as it grows, so that an export (held to the 1 s
 # limit) only has the last piece left to do.
 CHUNK = 1 << 20
@@ -41,8 +42,11 @@ def replay(data: bytes) -> State:
     gc.disable()
     try:
         state = State()
+        state.bulk = True
         for line in data.splitlines():
             state.apply(json.loads(line))
+        state.bulk = False
+        state.settle()
         gc.freeze()             # what was built lives on: never worth traversing
         return state
     finally:
@@ -164,7 +168,7 @@ def _pack(chunk: bytes) -> str:
 
 def _mac(form: str, pieces: list) -> str:
     mac = hmac.new(_SEAL, digestmod=hashlib.sha256)
-    if form != EARLIER_FORMAT:      # earlier services sealed the pieces alone
+    if form != FIRST_FORMAT:        # the first services sealed the pieces alone
         mac.update(form.encode("ascii") + b"\n")
     for piece in pieces:
         mac.update(piece.encode("ascii") + b"\n")
@@ -172,13 +176,13 @@ def _mac(form: str, pieces: list) -> str:
 
 
 def open_document(body) -> tuple:
-    """The journal inside a parsed export document, and whether an earlier stage wrote it."""
+    """The journal inside a parsed export document, and the document's format."""
     if (not isinstance(body, dict) or set(body) != {"format", "data", "mac"}
-            or body["format"] not in (FORMAT, EARLIER_FORMAT)
+            or body["format"] not in (FORMAT, THIRD_FORMAT, FIRST_FORMAT)
             or not isinstance(body["data"], list)
             or not all(isinstance(piece, str) and piece.isascii() for piece in body["data"])
             or not isinstance(body["mac"], str) or not body["mac"].isascii()
             or not hmac.compare_digest(_mac(body["format"], body["data"]), body["mac"])):
         raise BadDocument("not a document this service produced")
     data = b"".join(zlib.decompress(base64.b64decode(piece)) for piece in body["data"])
-    return data, body["format"] == EARLIER_FORMAT
+    return data, body["format"]
