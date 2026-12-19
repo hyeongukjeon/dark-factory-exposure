@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exposure · Operations</title>
+  <link rel="icon" href="data:,">
+  <style>/*STYLE*/</style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <h1>Exposure</h1>
+        <p>Fleet operations</p>
+      </div>
+    </div>
+    <form id="access" class="access" autocomplete="off">
+      <label for="token">Ops token</label>
+      <input id="token" data-testid="dashboard-token" type="password" spellcheck="false"
+             autocapitalize="off" autocomplete="off" placeholder="Paste the ops token">
+      <button type="submit" class="primary" data-testid="dashboard-open">Open</button>
+      <button type="button" id="refresh" data-testid="dashboard-refresh">Refresh</button>
+    </form>
+  </header>
+
+  <main>
+    <p id="error" class="banner error" role="alert" data-testid="dashboard-error" hidden></p>
+    <p id="notice" class="banner warning" role="status" hidden></p>
+    <p id="progress" class="progress" role="status" hidden>Reading the fleet…</p>
+
+    <section id="welcome" class="welcome">
+      <h2>See what the fleet is exposed to</h2>
+      <p>Enter the operations token above to read the open exposures, what is overdue or being
+        exploited, and the risk the fleet carries today.</p>
+    </section>
+
+    <div id="fleet" hidden>
+      <form id="when" class="when" autocomplete="off" novalidate>
+        <label for="asof">As of day</label>
+        <input id="asof" data-testid="dashboard-as-of" type="text" inputmode="numeric"
+               placeholder="now" aria-describedby="asof-hint">
+        <button type="submit" data-testid="dashboard-as-of-show">Show</button>
+        <button type="button" id="now" data-testid="dashboard-now" hidden>Back to now</button>
+        <span id="asof-hint" class="muted">Leave empty for the fleet as it is now.</span>
+      </form>
+      <p id="past" class="banner past" role="status" data-testid="dashboard-past" hidden></p>
+
+      <dl class="summary">
+        <div class="card"><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+        <div class="card"><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+        <div class="card" data-alarm="overdue"><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+        <div class="card" data-alarm="exploited"><dt>Exploited, open</dt><dd data-testid="summary-exploited-open"></dd></div>
+        <div class="card"><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+      </dl>
+
+      <section class="panel" aria-labelledby="exposures-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="exposures-title">Open exposures</h2>
+            <p id="shown" class="muted"></p>
+          </div>
+          <label class="filter">Ecosystem
+            <select id="ecosystem" data-testid="exposures-ecosystem">
+              <option value="">All ecosystems</option>
+              <option value="plain">plain</option>
+              <option value="wren">wren</option>
+              <option value="heron">heron</option>
+              <option value="crane">crane</option>
+            </select>
+          </label>
+        </div>
+        <div class="row columns" aria-hidden="true">
+          <span>Deployment · advisory</span><span>Package</span><span>Version</span>
+          <span>Via top-level package</span><span>Fix by day</span><span>State</span>
+        </div>
+        <div id="exposures" data-testid="exposures"></div>
+        <p id="empty" class="empty" hidden></p>
+      </section>
+    </div>
+  </main>
+  <script>/*SCRIPT*/</script>
+</body>
+</html>
