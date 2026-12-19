@@ -1,7 +1,7 @@
 """Plan rules 3 and 4 straight against the planner function (no HTTP): many small random
 fleets checked by the reference model's exhaustive search.
 
-    python fuzz_planner3.py FIRST COUNT [SHAPE]     SHAPE=mixed|shared|wide|deep
+    python fuzz_planner3.py FIRST COUNT [SHAPE]     SHAPE=mixed|shared|wide|deep|knots|few|twins
 """
 import os
 import random
@@ -20,6 +20,8 @@ SHAPES = {   # deployments, packages per ecosystem, per deployment, versions, ec
     "deep": (3, 7, 7, 4, ("heron", "crane"), (1, 1, 1, 2)),
     "knots": (6, 4, 4, 7, ("wren",), (2, 2, 3)),
     "few": (10, 3, 3, 8, ("wren",), (1, 1, 2)),
+    # many deployments running exactly the same, some with no window that day
+    "twins": (12, 4, 4, 6, ("wren",), (1, 2, 2)),
 }
 
 
@@ -47,6 +49,12 @@ def make(seed, shape):
         chosen = r.sample(pks, min(per, len(pks)))
         m.deps[d]["packages"] = {p: text(p[0], r.choice([0, 0, 1, 2])) for p in chosen}
         m.deps[d]["criticality"] = r.randint(1, 5)
+    if shape == "twins":
+        templates = [dict(m.deps[d]["packages"]) for d in ids[:r.choice([1, 2, 3])]]
+        for d in ids:
+            m.deps[d]["packages"] = dict(r.choice(templates))
+            if r.random() < .2:
+                m.deps[d]["windows"] = [1]
     for a in range(r.randint(2, 7)):
         pk = r.choice(pks)
         m.advisories[f"A{a}"] = {

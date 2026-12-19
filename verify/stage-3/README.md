@@ -15,7 +15,7 @@ with Chromium (set `PY` to that interpreter).
 | `test_plans3.py` | plan rule 3 and the replaced rule 4 against exhaustive search |
 | `load3.py loose\|tight\|tangled` | latency at the full data volume with requirements, 50 in flight |
 | `history3.py` | reads of the past, export, import and restart after 54,000 scans |
-| `busy3.py SHAPE` | a plan beside 30 clients reading without pause, against the 1 s limit |
+| `busy3.py SHAPE [READERS]` | a plan beside clients (30 by default, in their own processes) reading without pause |
 | `test_dashboard3.py` | the dashboard in a browser: `via`, past days, refused days, narrow widths |
 | `as_stage2.py` | pytest plugin to run the `../stage-2` checks against a stage-3 service |
 | `fuzz_planner3.py SEED COUNT SHAPE` | rules 3 and 4 against exhaustive search, planner called directly |
