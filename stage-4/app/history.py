@@ -90,9 +90,9 @@ class History:
         events = self.events.get(package)
         if events is None:
             return NONE
-        position = bisect_right(events[0], moment)
-        if position == len(events[0]):
+        if events[0][-1] <= moment:                 # nothing has been revised since
             return self.covers(package, version)
+        position = bisect_right(events[0], moment)
         key = package, position, version    # the past does not change: never out of date
         found = self.covering_then.get(key)
         if found is None:
@@ -133,10 +133,10 @@ class History:
             events = self.events.get(package)
             if events is None:
                 continue
-            revised = events[1][bisect_left(events[0], moment):
-                                bisect_right(events[0], (until, END))]
-            again.update(revised)
             differ = gone ^ come
+            if events[0][-1] > moment:
+                again.update(self._parted(package, before, after, differ, moment,
+                                          (until, END)))
             if crowded:
                 again.update(differ)
                 continue
@@ -154,6 +154,18 @@ class History:
                 known_on.append(now)
                 noted.append(row[:4])
         return changes
+
+    def _parted(self, package: tuple, before, after, differ, first: tuple, last: tuple):
+        """The advisories revised between the moments `first` and `last` whose exposure can
+        differ between running `before` and `after` (versions of `package`, None: none): one
+        of those in `differ`, or one that holds only one of the two after some revision."""
+        days, ids = self.events[package]
+        for index in range(bisect_left(days, first), bisect_right(days, last)):
+            advisory_id, moment = ids[index], days[index]
+            if advisory_id in differ or (
+                    (before is not None and self.covered_at(advisory_id, before, moment))
+                    != (after is not None and self.covered_at(advisory_id, after, moment))):
+                yield advisory_id
 
     def _mend(self, deployment_id: str, advisory_id: str, holds: bool, stays: bool, first: int,
               until, now: int, changes: list):
@@ -173,15 +185,12 @@ class History:
             at = position - 1 if position & 1 else position - 2
             opened, closed = (ends[at], ends[at + 1]) if at >= 0 else (None, None)
 
-        def note(low, high, before, since):
-            high = min(high, now)
-            if low < high and before != since:
-                changes.append((low, high, advisory_id, before, since))
-
         if holds:
-            note(first, until, None, first)
+            if first < min(until, now):
+                changes.append((first, min(until, now), advisory_id, None, first))
             if stays and opened == until:       # the next exposure now starts earlier
-                note(until, closed, until, first)
+                if until < min(closed, now) and until != first:
+                    changes.append((until, min(closed, now), advisory_id, until, first))
                 if at is None:
                     held[advisory_id] = first
                 else:
@@ -192,12 +201,14 @@ class History:
                 where = bisect_right(ends, first)
                 ends[where:where] = first, until
         elif opened is not None and closed >= until:
-            note(first, until, opened, None)
+            if first < min(until, now):
+                changes.append((first, min(until, now), advisory_id, opened, None))
             rest = []                           # what is left of the interval
             if opened < first:
                 rest += opened, first
             if stays:
-                note(until, closed, opened, until)
+                if until < min(closed, now) and opened != until:
+                    changes.append((until, min(closed, now), advisory_id, opened, until))
                 if closed is END:
                     held[advisory_id] = until
                 elif until < closed:

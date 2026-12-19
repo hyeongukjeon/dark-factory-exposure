@@ -74,7 +74,8 @@ class Api:
         # keep arriving would take most of the planner's time and make both late.
         self.no_plan = threading.Event()
         self.no_plan.set()
-        self.asked = 0.0            # when the last request came in
+        self.serving = set()        # the threads answering a request
+        self.asked = 0.0            # when the last request came in or was answered
         self.state, self.journal = self.store.load()
         self.warm(self.state)
         # (path pattern, {method: (who may call, handler)}); None needs no token
@@ -104,8 +105,16 @@ class Api:
 
     def handle(self, method: str, target: str, headers, body: bytes):
         """The status and body (bytes or None) that answer one request."""
+        thread = threading.get_ident()
+        self.serving.add(thread)
+        try:
+            return self.route(method, target, headers, body)
+        finally:
+            self.asked = time.monotonic()
+            self.serving.discard(thread)
+
+    def route(self, method: str, target: str, headers, body: bytes):
         path, _, query = target.partition("?")
-        self.asked = time.monotonic()
         if method == "GET":
             # until this one plan is done, not those queued behind it
             self.no_plan.wait(READ_HOLD)
@@ -504,7 +513,7 @@ class Api:
 
     def import_(self, request):
         try:
-            data, form = open_document(validate.parse(request.body))
+            data, form, packed = open_document(validate.parse(request.body))
             state: State = replay(data)
         except (validate.Invalid, BadDocument) as exc:
             raise invalid(str(exc)) from exc
@@ -519,18 +528,18 @@ class Api:
             state.apply(floor)
             data += encode(floor)
         with self.writing, self.lock:
-            self.journal = self.store.replace(data)
+            self.journal = self.store.replace(data, packed)
             self.state = state
         self.warm(state)
         return 204, None
 
     def warm(self, state: State):
-        """After a restart or an import, take the totals of the past days while no requests
-        arrive, so that many first reads of them at once do not queue behind one another."""
+        """After a restart or an import, take the totals of the past days while no request
+        is being answered, so that many first reads of them at once do not queue behind one another."""
         def run():
             day = 0
             while day < min(state.day, WARMED_DAYS) and self.state is state:
-                if time.monotonic() - self.asked < QUIET:
+                if self.serving or time.monotonic() - self.asked < QUIET:
                     time.sleep(QUIET)
                     continue
                 with self.lock:

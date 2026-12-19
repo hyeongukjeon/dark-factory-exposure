@@ -579,9 +579,11 @@ class State(History):
 
     def _apply_scan(self, record):
         deployment_id, day = record["deployment_id"], record["day"]
-        # rows are [ecosystem, name, version]; stage 1 wrote [name, version]
-        rows = (row if len(row) == 3 else [versions.DEFAULT, *row] for row in record["packages"])
-        new = {(of, name): version for of, name, version in sorted(rows)}
+        # rows are [ecosystem, name, version], sorted; stage 1 wrote [name, version]
+        rows = record["packages"]
+        if rows and len(rows[0]) == 2:
+            rows = [[versions.DEFAULT, *row] for row in rows]
+        new = {(of, name): version for of, name, version in rows}
         late = day < self.day
         known_on = self.day if late else day
         history = self.scans.get(deployment_id)
@@ -598,12 +600,10 @@ class State(History):
         deployment = self.deployments[deployment_id]
         old = deployment["packages"]
         if latest:
-            for package in new:
-                if package not in old:
-                    self.running.setdefault(package, set()).add(deployment_id)
-            for package in old:
-                if package not in new:
-                    self.running[package].discard(deployment_id)
+            for package in new.keys() - old.keys():
+                self.running.setdefault(package, set()).add(deployment_id)
+            for package in old.keys() - new.keys():
+                self.running[package].discard(deployment_id)
             deployment["packages"] = new
             deployment["last_scan_day"] = day
             self.tops.pop(deployment_id, None)
@@ -612,7 +612,7 @@ class State(History):
                         else dict(zip(*history[1][position - 1][1:])))
             self._late_scan(deployment_id, position, previous)
         else:
-            self._scanned(deployment_id, old, new, day)
+            self._scanned(deployment_id, new, day)
 
     def _late_scan(self, deployment_id: str, position: int, previous: dict):
         """A scan older than the highest day: note what it changed of the past."""
@@ -623,33 +623,34 @@ class State(History):
             self.overlays.pop(self.day, None)
         self._touch(deployment_id)
 
-    def _scanned(self, deployment_id: str, old: dict, new: dict, day: int):
-        """A scan newer than everything else: only what differs has to be looked at."""
+    def _scanned(self, deployment_id: str, new: dict, day: int):
+        """A scan newer than everything else: the deployment is now exposed to what holds the
+        versions it reports. (A replay does this tens of thousands of times, so the sets are
+        put together by the interpreter, not one by one.)"""
         held = self.held[deployment_id]
-        closing: list = []
-        changed = False
-        for package, version in new.items():
-            before = old.get(package)
-            if before == version:
-                continue
-            gone = NONE if before is None else self.covers(package, before)
-            come = self.covers(package, version)
-            if gone != come:          # an exposure that stays open keeps its opening day
-                changed = True
-                closing.extend(gone - come)
-                for advisory_id in come - gone:
-                    held[advisory_id] = day
-        for package, version in old.items():
-            if package not in new:
-                gone = self.covers(package, version)
-                if gone:
-                    changed = True
-                    closing.extend(gone)
+        covering = self.covering
+        try:
+            parts = [covering[package][version] for package, version in new.items()]
+        except KeyError:
+            parts = [self.covers(package, version) for package, version in new.items()]
+        now = NONE.union(*parts)
+        closing = held.keys() - now     # one that stays open keeps its opening day
+        opening = now - held.keys()
         if closing:
-            marks = self.closed.setdefault(deployment_id, {})
-            for advisory_id in closing:
-                close(held, marks, advisory_id, day)
-        if changed:
+            marks = self.closed.get(deployment_id)
+            if marks is None:
+                marks = self.closed[deployment_id] = {}
+            for advisory_id in closing:             # as `close`, without the calls
+                opened = held.pop(advisory_id)
+                if opened < day:
+                    found = marks.get(advisory_id)
+                    if found is None:
+                        marks[advisory_id] = [opened, day]
+                    else:
+                        found += opened, day
+        for advisory_id in opening:
+            held[advisory_id] = day
+        if closing or opening:
             self._touch(deployment_id)
 
     def _apply_plan(self, record):

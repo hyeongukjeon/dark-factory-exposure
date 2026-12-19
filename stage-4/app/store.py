@@ -94,6 +94,10 @@ class Journal:
             offset += len(chunk)
         return b"".join(chunks)
 
+    def reuse(self, packed):
+        """Take over chunks compressed before, to be spared compressing them again."""
+        self._packed = list(packed)
+
     def pack(self):
         """Compress every whole chunk not yet compressed."""
         if self.size < (len(self._packed) + 1) * CHUNK:
@@ -144,8 +148,9 @@ class Store:
         journal.pack()
         return state, journal
 
-    def replace(self, data: bytes) -> Journal:
-        """Make `data` the whole journal, atomically and durably."""
+    def replace(self, data: bytes, packed=()) -> Journal:
+        """Make `data` the whole journal, atomically and durably. `packed` are the pieces of an
+        export document already known to hold the first whole chunks of it."""
         temporary = self.path + ".new"
         with open(temporary, "wb") as handle:
             handle.write(data)
@@ -155,6 +160,7 @@ class Store:
         _sync_directory(self.directory)
         journal = Journal(self.path)
         journal.synced = journal.size
+        journal.reuse(packed)
         journal.pack()
         return journal
 
@@ -173,7 +179,8 @@ def _mac(form: str, pieces: list) -> str:
 
 
 def open_document(body) -> tuple:
-    """The journal inside a parsed export document, and the document's format."""
+    """The journal inside a parsed export document, the document's format, and those of its
+    pieces that are whole chunks of the journal."""
     if (not isinstance(body, dict) or set(body) != {"format", "data", "mac"}
             or body["format"] not in (FORMAT, THIRD_FORMAT, FIRST_FORMAT)
             or not isinstance(body["data"], list)
@@ -181,5 +188,10 @@ def open_document(body) -> tuple:
             or not isinstance(body["mac"], str) or not body["mac"].isascii()
             or not hmac.compare_digest(_mac(body["format"], body["data"]), body["mac"])):
         raise BadDocument("not a document this service produced")
-    data = b"".join(zlib.decompress(base64.b64decode(piece)) for piece in body["data"])
-    return data, body["format"]
+    chunks, whole = [], []
+    for piece in body["data"]:
+        chunk = zlib.decompress(base64.b64decode(piece))
+        if len(chunk) == CHUNK and len(whole) == len(chunks):
+            whole.append(piece)
+        chunks.append(chunk)
+    return b"".join(chunks), body["format"], whole
