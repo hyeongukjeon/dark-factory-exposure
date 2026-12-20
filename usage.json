@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/hyeonguk/df-final",
+  "sessions": 12,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 2146,
+      "cache_write": 3880005,
+      "cache_read": 199377844,
+      "output": 1238657,
+      "first": "2026-12-19T08:24:09.470Z",
+      "last": "2026-12-19T21:10:28.880Z",
+      "sessions": 12
+    }
+  }
+}
